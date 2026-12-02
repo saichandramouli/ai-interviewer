@@ -8,12 +8,93 @@ from interviews.models import Interview, InterviewQuestion
 from interviews.services.question_generator import (
     generate_interview_plan,
     ConfigurationError,
+    AIServiceError,
     OpenAIServiceError,
     PlanValidationError,
     QuestionGenerationError,
 )
 
 logger = logging.getLogger(__name__)
+
+
+@shared_task(
+    bind=True,
+    name='interviews.tasks.process_live_transcript_turn',
+    max_retries=5,
+    default_retry_delay=2,
+    time_limit=60,
+    soft_time_limit=45,
+)
+def process_live_transcript_turn(self, interview_id: str, transcript_entry_id: int):
+    """
+    Asynchronously processes a live candidate transcript turn with per-interview lock
+    serialization, fragment coalescing, and deferred retry when the interview is busy.
+    """
+    from interviews.services.meetstream_service import TranscriptProcessingService, TurnDeferredError
+    try:
+        TranscriptProcessingService.process_candidate_turn(
+            interview_id,
+            transcript_entry_id,
+            defer_if_busy=True,
+        )
+    except TurnDeferredError as deferred:
+        logger.info("Deferring live transcript turn (interview=%s, entry=%s): %s", interview_id, transcript_entry_id, deferred)
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=deferred, countdown=2)
+    except Exception as exc:
+        logger.error(f"Failed to process live transcript turn (interview={interview_id}, entry={transcript_entry_id}): {exc}")
+        if self.request.retries < 2:
+            raise self.retry(exc=exc, countdown=5)
+
+
+@shared_task(
+    bind=True,
+    name='interviews.tasks.trigger_initial_ai_greeting',
+    max_retries=2,
+    default_retry_delay=5,
+    time_limit=60,
+    soft_time_limit=45,
+)
+def trigger_initial_ai_greeting(self, interview_id: str):
+    """
+    Asynchronously triggers the initial AI greeting when MeetStream bot joins call.
+    Uses database-backed InterviewEvent idempotency to prevent duplicate greetings.
+    """
+    from interviews.services.meetstream_service import TranscriptProcessingService
+    try:
+        return TranscriptProcessingService.deliver_initial_ai_greeting(interview_id)
+    except Exception as exc:
+        logger.error("Failed to deliver initial AI greeting for interview %s: %s", interview_id, exc)
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc)
+        raise
+
+
+@shared_task(
+    bind=True,
+    name='interviews.tasks.diagnostic_deliver_synthetic_audio',
+    max_retries=0,
+    time_limit=30,
+)
+def diagnostic_deliver_synthetic_audio(self, interview_id: str, raw_pcm_bytes_b64: str):
+    """
+    Diagnostic Celery task: exercises the actual production stream_tts_audio_to_meet
+    service using synthetic PCM audio bytes to prove Celery-to-Daphne Channels delivery.
+    """
+    import os
+    import base64
+    from interviews.services.meetstream_service import TranscriptProcessingService
+
+    worker_pid = os.getpid()
+    logger.info("Diagnostic Celery task running on worker PID %s for interview %s", worker_pid, interview_id)
+    pcm_bytes = base64.b64decode(raw_pcm_bytes_b64)
+    success = TranscriptProcessingService.stream_tts_audio_to_meet(interview_id, pcm_bytes)
+    return {
+        "success": success,
+        "worker_pid": worker_pid,
+        "interview_id": interview_id,
+        "bytes_count": len(pcm_bytes),
+    }
 
 
 @shared_task(
@@ -111,14 +192,15 @@ def generate_plan_task(self, operation_id: str, interview_id: str):
         operation.completed_at = timezone.now()
         operation.save(update_fields=['status', 'status_message', 'error_code', 'completed_at'])
         return
-    except OpenAIServiceError as e:
+    except (AIServiceError, OpenAIServiceError) as e:
         # Transient network / rate limit error - apply bounded retry up to max_retries
-        logger.warning(f"Transient AI service error: {e}. Retrying task ({self.request.retries}/{self.max_retries})...")
-        if self.request.retries < self.max_retries:
+        is_retryable = getattr(e, "is_retryable", True)
+        if is_retryable and self.request.retries < self.max_retries:
+            logger.warning(f"Transient AI service error: {e}. Retrying task ({self.request.retries}/{self.max_retries})...")
             raise self.retry(exc=e)
         else:
             operation.status = AsyncOperation.STATUS_FAILED
-            operation.status_message = "AI service temporarily unavailable after retries. Please retry later."
+            operation.status_message = str(e) or "AI service temporarily unavailable after retries. Please retry later."
             operation.error_code = "AI_SERVICE_UNAVAILABLE"
             operation.completed_at = timezone.now()
             operation.save(update_fields=['status', 'status_message', 'error_code', 'completed_at'])
@@ -339,3 +421,60 @@ def send_candidate_invitation_email_task(
             raise self.retry(exc=exc, countdown=15 * (2 ** self.request.retries))
         else:
             logger.error("Max retries exceeded for email delivery (token_id=%s).", token_id)
+
+
+@shared_task(
+    bind=True,
+    name='interviews.tasks.reconcile_active_meetstream_bots',
+    max_retries=1,
+    time_limit=120,
+)
+def reconcile_active_meetstream_bots(self):
+    """
+    Periodic task to reconcile active MeetStream bots that may have ended without
+    receiving an explicit lifecycle webhook.
+    Safe: Checks GET /api/v1/bots/{bot_id}/status and invokes InterviewCompletionClassifier.
+    """
+    from integrations.meetstream.client import MeetStreamClient, MeetStreamError
+    from interviews.services.lifecycle_service import (
+        InterviewCompletionClassifier,
+        normalize_meetstream_lifecycle_state,
+    )
+
+    active_interviews = Interview.objects.filter(
+        bot_status__in=['calling', 'in_call'],
+        meetstream_bot_id__isnull=False,
+    ).exclude(meetstream_bot_id='')
+
+    logger.info("Running periodic MeetStream bot status reconciliation for %d active interviews.", active_interviews.count())
+
+    client = MeetStreamClient()
+    for interview in active_interviews:
+        bot_id = interview.meetstream_bot_id
+        try:
+            status_data = client.get_bot_status(bot_id)
+            raw_state, phase, mapped_bot_status = normalize_meetstream_lifecycle_state(status_data)
+
+            if phase in ('terminal_done', 'terminal_failed') and mapped_bot_status:
+                logger.info(
+                    "Reconciling interview %s: MeetStream bot %s reached terminal remote status '%s' (-> %s).",
+                    interview.id, bot_id, raw_state, mapped_bot_status
+                )
+                InterviewCompletionClassifier.reconcile_terminal_status(
+                    interview=interview,
+                    bot_status=mapped_bot_status,
+                )
+            elif phase == 'in_call' and interview.bot_status == 'calling':
+                interview.bot_status = 'in_call'
+                if not interview.started_at:
+                    interview.started_at = timezone.now()
+                if interview.status in (Interview.STATUS_SCHEDULED, Interview.STATUS_CALLING):
+                    interview.status = Interview.STATUS_IN_PROGRESS
+                interview.save(update_fields=['bot_status', 'started_at', 'status', 'updated_at'])
+        except MeetStreamError as err:
+            logger.warning("Failed to fetch remote bot status for interview %s (bot %s): %s", interview.id, bot_id, str(err))
+        except Exception as exc:
+            logger.exception("Unexpected error reconciling interview %s: %s", interview.id, str(exc))
+
+    from interviews.services.lifecycle_service import detect_interrupted_dispatches
+    detect_interrupted_dispatches(record_audit_event=True)

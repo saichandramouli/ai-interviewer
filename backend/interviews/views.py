@@ -3,10 +3,10 @@ from django.db import transaction
 from django.urls import reverse
 from django.utils import timezone
 from django.http import HttpResponse
-from rest_framework import viewsets, permissions, status
+from rest_framework import viewsets, permissions, status, filters
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from accounts.permissions import IsRecruiterUser
+from accounts.permissions import IsRecruiterUser, IsAdminUser
 from interviews.models import Interview, InterviewQuestion, TranscriptEntry
 from interviews.serializers import (
     InterviewListSerializer,
@@ -714,3 +714,67 @@ class InterviewViewSet(viewsets.ModelViewSet):
             "sent_at": latest_token.sent_at.isoformat() if latest_token.sent_at else None,
             "delivery_error": latest_token.delivery_error,
         }, status=status.HTTP_200_OK)
+
+
+class AdminInterviewViewSet(viewsets.ReadOnlyModelViewSet):
+    """
+    Dedicated Admin-only endpoint for full visibility into all interviews across
+    the platform, including candidate profiles, jobs, questions, transcripts,
+    bot status, premature termination reasons, and evaluations.
+    Strictly restricted to Admin users (is_staff or is_superuser).
+    """
+    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    filter_backends = [filters.SearchFilter, filters.OrderingFilter]
+    search_fields = [
+        'candidate__full_name',
+        'candidate__email',
+        'job__title',
+        'created_by__email',
+        'meetstream_bot_id',
+    ]
+    ordering_fields = ['created_at', 'updated_at', 'status', 'bot_status', 'scheduled_at']
+    ordering = ['-created_at']
+
+    def get_queryset(self):
+        qs = Interview.objects.all().select_related(
+            'candidate',
+            'job',
+            'created_by'
+        ).prefetch_related('questions', 'transcripts')
+        status_param = self.request.query_params.get('status')
+        if status_param:
+            qs = qs.filter(status=status_param)
+        bot_status_param = self.request.query_params.get('bot_status')
+        if bot_status_param:
+            qs = qs.filter(bot_status=bot_status_param)
+        return qs
+
+    def get_serializer_class(self):
+        if self.action == 'list':
+            return InterviewListSerializer
+        return InterviewDetailSerializer
+
+    @action(detail=True, methods=['get'], url_path='questions')
+    def questions(self, request, pk=None):
+        interview = self.get_object()
+        questions = interview.questions.all().order_by('sequence_number')
+        serializer = InterviewQuestionSerializer(questions, many=True)
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['get'], url_path='transcript')
+    def transcript(self, request, pk=None):
+        interview = self.get_object()
+        transcripts = interview.transcripts.all().order_by('sequence_number')
+        serializer = TranscriptEntrySerializer(transcripts, many=True)
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['get'], url_path='evaluation')
+    def evaluation(self, request, pk=None):
+        interview = self.get_object()
+        if not hasattr(interview, 'evaluation'):
+            return Response(
+                {"detail": "No evaluation found for this interview.", "evaluation_status": "not_generated"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        serializer = EvaluationResultSerializer(interview.evaluation)
+        return Response(serializer.data)

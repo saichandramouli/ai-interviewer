@@ -1,0 +1,317 @@
+import os
+import re
+import io
+import wave
+import struct
+import logging
+from typing import Optional, Dict, Any, List
+
+from integrations.speech.tts.base import BaseTTSProvider
+from integrations.speech.base import (
+    TTSResult,
+    TTSError,
+    ProviderTimeoutError,
+    ProviderRateLimitError,
+    AudioValidationError,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def split_text_into_sentences(text: str, max_chars: int = 450) -> List[str]:
+    """
+    Safely splits text at natural sentence boundaries (. ! ? ; :) and comma/clause
+    boundaries to strictly honor the Chatterbox max request length (<= 500 characters).
+    Never cuts words arbitrarily.
+    """
+    if not text or not text.strip():
+        return []
+
+    text = text.strip()
+    if len(text) <= max_chars:
+        return [text]
+
+    # Split using sentence boundary regex while preserving delimiters
+    raw_sentences = re.split(r'([.!?]+[\s\n]+)', text)
+    segments = []
+    current_segment = ""
+
+    # Recombine split sentence chunks and delimiters
+    reconstructed = []
+    i = 0
+    while i < len(raw_sentences):
+        sentence_part = raw_sentences[i]
+        delimiter = raw_sentences[i + 1] if i + 1 < len(raw_sentences) else ""
+        full_sentence = (sentence_part + delimiter).strip()
+        if full_sentence:
+            reconstructed.append(full_sentence)
+        i += 2
+
+    for sentence in reconstructed:
+        if len(sentence) <= max_chars:
+            if current_segment and len(current_segment) + len(sentence) + 1 > max_chars:
+                segments.append(current_segment.strip())
+                current_segment = sentence
+            else:
+                current_segment = f"{current_segment} {sentence}".strip() if current_segment else sentence
+        else:
+            # If a single sentence exceeds max_chars, split on commas or spaces
+            sub_clauses = re.split(r'([,;:—]+[\s\n]+)', sentence)
+            sub_rec = []
+            j = 0
+            while j < len(sub_clauses):
+                clause_part = sub_clauses[j]
+                delm = sub_clauses[j + 1] if j + 1 < len(sub_clauses) else ""
+                full_clause = (clause_part + delm).strip()
+                if full_clause:
+                    sub_rec.append(full_clause)
+                j += 2
+
+            for clause in sub_rec:
+                if len(clause) <= max_chars:
+                    if current_segment and len(current_segment) + len(clause) + 1 > max_chars:
+                        segments.append(current_segment.strip())
+                        current_segment = clause
+                    else:
+                        current_segment = f"{current_segment} {clause}".strip() if current_segment else clause
+                else:
+                    # Final fallback: split on whitespace words
+                    words = clause.split()
+                    for word in words:
+                        if current_segment and len(current_segment) + len(word) + 1 > max_chars:
+                            segments.append(current_segment.strip())
+                            current_segment = word
+                        else:
+                            current_segment = f"{current_segment} {word}".strip() if current_segment else word
+
+    if current_segment and current_segment.strip():
+        segments.append(current_segment.strip())
+
+    return segments
+
+
+def concatenate_wav_buffers(audio_buffers: List[bytes]) -> bytes:
+    """
+    Concatenates multiple WAV audio byte buffers into a single valid WAV buffer.
+    If buffers are raw PCM, concatenates them directly.
+    """
+    if not audio_buffers:
+        return b""
+    if len(audio_buffers) == 1:
+        return audio_buffers[0]
+
+    valid_wavs = []
+    pcm_chunks = []
+    channels = 1
+    sample_width = 2
+    framerate = 48000
+
+    for buf in audio_buffers:
+        try:
+            with wave.open(io.BytesIO(buf), 'rb') as wf:
+                channels = wf.getnchannels()
+                sample_width = wf.getsampwidth()
+                framerate = wf.getframerate()
+                pcm_chunks.append(wf.readframes(wf.getnframes()))
+                valid_wavs.append(True)
+        except (wave.Error, EOFError):
+            valid_wavs.append(False)
+            pcm_chunks.append(buf)
+
+    # Reconstruct combined WAV if all or any was a valid WAV
+    combined_pcm = b"".join(pcm_chunks)
+    out_io = io.BytesIO()
+    with wave.open(out_io, 'wb') as out_wf:
+        out_wf.setnchannels(channels)
+        out_wf.setsampwidth(sample_width)
+        out_wf.setframerate(framerate)
+        out_wf.writeframes(combined_pcm)
+
+    return out_io.getvalue()
+
+
+class NVIDIAChatterboxTTSProvider(BaseTTSProvider):
+    """
+    Production-grade Text-to-Speech provider implementing NVIDIA Chatterbox
+    Multilingual TTS via NVIDIA Cloud Functions (NVCF) gRPC gateway.
+    Enforces safe text length chunking (<= 500 characters) and audio concatenation.
+    """
+
+    DEFAULT_SERVER = "grpc.nvcf.nvidia.com:443"
+    DEFAULT_FUNCTION_ID = "ddacc747-1269-4fab-bfd9-8f593dead106"
+    DEFAULT_VOICE = "Chatterbox-Multilingual.en-US.Male"
+    DEFAULT_LANGUAGE = "en-US"
+    DEFAULT_TIMEOUT_SECONDS = 25.0
+    MAX_CHUNK_CHARS = 450  # Safe headroom below NVIDIA's 500-char hard ceiling
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        server: Optional[str] = None,
+        function_id: Optional[str] = None,
+        voice_id: Optional[str] = None,
+        language: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ):
+        super().__init__(provider_name="nvidia_chatterbox")
+        raw_key = api_key or os.getenv("NVIDIA_API_KEY", "")
+        self.api_key = raw_key.strip("\"' \t\r\n") if raw_key else ""
+        self.server = server or os.getenv("NVIDIA_TTS_SERVER", self.DEFAULT_SERVER)
+        self.function_id = function_id or os.getenv("NVIDIA_TTS_FUNCTION_ID", self.DEFAULT_FUNCTION_ID)
+        self.default_voice = voice_id or os.getenv("NVIDIA_TTS_VOICE", self.DEFAULT_VOICE)
+        self.default_language = language or os.getenv("NVIDIA_TTS_LANGUAGE", self.DEFAULT_LANGUAGE)
+        self.timeout = float(timeout or os.getenv("NVIDIA_TTS_TIMEOUT", self.DEFAULT_TIMEOUT_SECONDS))
+        self._cached_rcl = None
+        self._cached_client = None
+
+    def _get_grpc_client(self):
+        """
+        Dynamically imports and configures the NVIDIA Riva gRPC client, reusing
+        the SSL channel across segments on the same provider instance to avoid
+        redundant TLS handshakes. Raises TTSError if credentials or packages are missing.
+        """
+        if not self.api_key:
+            raise TTSError(
+                "NVIDIA API key is not configured.",
+                error_code="TTS_AUTH_MISSING"
+            )
+
+        if self._cached_rcl is not None and self._cached_client is not None:
+            return self._cached_rcl, self._cached_client
+
+        try:
+            import grpc
+            import riva.client as rcl
+        except ImportError as e:
+            raise TTSError(
+                f"Missing NVIDIA Riva/gRPC dependencies: {e}. Please install nvidia-riva-client and grpcio.",
+                error_code="TTS_DEPENDENCY_MISSING"
+            )
+
+        auth = rcl.Auth(
+            use_ssl=True,
+            uri=self.server,
+            metadata_args=[
+                ["function-id", self.function_id],
+                ["authorization", f"Bearer {self.api_key}"],
+            ]
+        )
+        self._cached_rcl = rcl
+        self._cached_client = rcl.SpeechSynthesisService(auth)
+        return self._cached_rcl, self._cached_client
+
+    def synthesize(
+        self,
+        text: str,
+        voice_id: Optional[str] = None,
+        language: Optional[str] = None,
+        output_format: str = "audio/wav",
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> TTSResult:
+        """
+        Synthesizes text into speech. Splits text into <= 450 character segments,
+        synthesizes each segment, and concatenates the resulting audio streams.
+        """
+        self.validate_text(text)
+
+        target_voice = voice_id or self.default_voice
+        target_lang = language or self.default_language
+
+        # Split long prompt into sentence segments to respect Chatterbox 500-char limit
+        text_segments = split_text_into_sentences(text, max_chars=self.MAX_CHUNK_CHARS)
+        if not text_segments:
+            raise AudioValidationError("No valid text segments to synthesize.", error_code="EMPTY_TEXT")
+
+        audio_chunks = []
+        total_duration = 0.0
+
+        for segment in text_segments:
+            seg_audio, seg_duration = self._synthesize_segment(segment, target_voice, target_lang)
+            if not seg_audio:
+                raise TTSError("Received empty audio response from NVIDIA Chatterbox.", error_code="TTS_EMPTY_AUDIO")
+            audio_chunks.append(seg_audio)
+            total_duration += seg_duration
+
+        final_audio = concatenate_wav_buffers(audio_chunks)
+
+        return TTSResult(
+            audio_bytes=final_audio,
+            audio_format="audio/wav",
+            sample_rate=48000,
+            duration_seconds=round(total_duration, 2),
+            provider_name=self.provider_name,
+            metadata={
+                "voice_id": target_voice,
+                "language": target_lang,
+                "segments_count": len(text_segments),
+                "function_id": self.function_id,
+            }
+        )
+
+    def _synthesize_segment(self, segment_text: str, voice_name: str, language_code: str):
+        """
+        Executes a single gRPC synthesis call for one text segment with error handling.
+        """
+        rcl, client = self._get_grpc_client()
+
+        try:
+            # Configure request parameters
+            resp = client.synthesize(
+                text=segment_text,
+                voice_name=voice_name,
+                language_code=language_code,
+                sample_rate_hz=48000,
+                encoding=rcl.AudioEncoding.LINEAR_PCM,
+                future=False,
+            )
+
+            audio_data = getattr(resp, "audio", b"")
+            # Calculate duration: 48000 samples/sec * 2 bytes/sample = 96000 bytes/sec
+            duration = max(0.5, len(audio_data) / 96000.0) if audio_data else 0.0
+            return audio_data, duration
+
+        except Exception as exc:
+            self._handle_grpc_error(exc)
+
+    def _handle_grpc_error(self, exc: Exception):
+        """
+        Maps gRPC errors into standardized, non-crashing SpeechError exceptions.
+        """
+        exc_str = str(exc)
+        status_code = getattr(exc, "code", lambda: None)()
+        code_name = getattr(status_code, "name", "") if status_code else ""
+
+        logger.error("NVIDIA Chatterbox gRPC synthesis error: %s (code=%s)", exc_str, code_name)
+
+        if "UNAUTHENTICATED" in code_name or "401" in exc_str:
+            raise TTSError(
+                "NVIDIA Chatterbox authentication failed. Verify NVIDIA_API_KEY.",
+                error_code="TTS_AUTH_FAILED"
+            ) from exc
+
+        if "PERMISSION_DENIED" in code_name or "403" in exc_str:
+            raise TTSError(
+                "NVIDIA Chatterbox entitlement or permission denied. Verify function-id access.",
+                error_code="TTS_ENTITLEMENT_DENIED"
+            ) from exc
+
+        if (
+            "DEADLINE_EXCEEDED" in code_name
+            or "deadline_exceeded" in exc_str.lower()
+            or "timeout" in exc_str.lower()
+        ):
+            raise ProviderTimeoutError(
+                "NVIDIA Chatterbox synthesis request timed out.",
+                error_code="TTS_TIMEOUT"
+            ) from exc
+
+        if "RESOURCE_EXHAUSTED" in code_name or "429" in exc_str:
+            raise ProviderRateLimitError(
+                "NVIDIA Chatterbox rate limit or quota exceeded.",
+                error_code="TTS_RATE_LIMIT"
+            ) from exc
+
+        raise TTSError(
+            f"NVIDIA Chatterbox synthesis failed: {exc_str}",
+            error_code="TTS_PROVIDER_ERROR"
+        ) from exc

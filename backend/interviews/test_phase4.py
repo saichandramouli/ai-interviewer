@@ -189,56 +189,273 @@ class Phase4ResumeAndQuestionGeneratorTests(TestCase):
         resp = self.client.post(url)
         self.assertEqual(resp.status_code, 401)
 
-    # 3. Question Generator Service Tests (Mocked OpenAI SDK)
+    # 3. Question Generator Service Tests (Mocked NVIDIA Nemotron)
     @patch.dict("os.environ", {}, clear=True)
-    def test_missing_openai_config_raises_error(self):
+    def test_missing_nvidia_config_raises_error(self):
         with self.assertRaises(ConfigurationError):
             generate_interview_plan(
                 resume_text="Resume content",
                 job_title="Dev",
                 job_description="Desc",
+                api_key="",
             )
 
-    @patch("interviews.services.question_generator.OpenAI")
-    @patch.dict("os.environ", {"OPENAI_API_KEY": "test-key", "OPENAI_TEXT_MODEL": "gpt-4o-mini"})
-    def test_question_generator_success(self, mock_openai_cls):
-        mock_client = MagicMock()
-        mock_openai_cls.return_value = mock_client
-
-        mock_plan = GeneratedInterviewPlan(
-            introduction="Welcome to the interview for Senior Backend Engineer.",
-            closing_statement="Thank you for your time. Our recruiting team will follow up within 48 hours.",
-            total_estimated_minutes=30,
-            questions=[
-                GeneratedQuestion(
-                    sequence_number=i,
-                    question_text=f"Question {i} regarding architecture and scaling.",
-                    category="technical",
-                    competency="System Design",
-                    expected_evidence="Mentions caching, sharding, and ACID properties.",
-                    suggested_follow_up="How did you handle read-heavy traffic?",
-                    estimated_minutes=3,
-                    max_score=10.0,
-                )
+    @patch("requests.Session.post")
+    def test_question_generator_success_nemotron(self, mock_post):
+        mock_plan_dict = {
+            "introduction": "Welcome to the interview for Senior Backend Engineer.",
+            "closing_statement": "Thank you for your time. Our recruiting team will follow up within 48 hours.",
+            "total_estimated_minutes": 30,
+            "questions": [
+                {
+                    "sequence_number": i,
+                    "question_text": f"Question {i} regarding architecture and scaling.",
+                    "category": "technical",
+                    "competency": "System Design",
+                    "expected_evidence": "Mentions caching, sharding, and ACID properties.",
+                    "suggested_follow_up": "How did you handle read-heavy traffic?",
+                    "estimated_minutes": 3,
+                    "max_score": 10.0,
+                }
                 for i in range(1, 9)
             ],
-        )
+        }
 
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock(message=MagicMock(parsed=mock_plan))]
-        mock_client.beta.chat.completions.parse.return_value = mock_response
+        mock_resp = MagicMock()
+        mock_resp.ok = True
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "choices": [
+                {"message": {"content": json.dumps(mock_plan_dict)}}
+            ]
+        }
+        mock_post.return_value = mock_resp
 
         plan = generate_interview_plan(
             resume_text="Candidate with extensive Python and Django background.",
             job_title="Senior Backend Engineer",
             job_description="Design resilient distributed architectures.",
             required_skills=["Python", "PostgreSQL"],
-            client=mock_client,
+            api_key="test-nv-key",
         )
 
         self.assertEqual(len(plan.questions), 8)
         self.assertEqual(plan.total_estimated_minutes, 30)
         self.assertIn("Welcome to the interview", plan.introduction)
+        self.assertEqual(plan.questions[0].competency, "System Design")
+
+    @patch("requests.Session.post")
+    def test_question_generator_handles_markdown_fence(self, mock_post):
+        mock_plan_dict = {
+            "introduction": "Hello and welcome.",
+            "closing_statement": "Thanks for speaking with us.",
+            "total_estimated_minutes": 25,
+            "questions": [
+                {
+                    "sequence_number": i,
+                    "question_text": f"Question {i}.",
+                    "category": "technical",
+                    "competency": "Python",
+                    "expected_evidence": "Clean code.",
+                    "suggested_follow_up": "Can you elaborate?",
+                    "estimated_minutes": 3,
+                    "max_score": 10.0,
+                }
+                for i in range(1, 8)
+            ],
+        }
+
+        mock_resp = MagicMock()
+        mock_resp.ok = True
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "choices": [
+                {"message": {"content": f"```json\n{json.dumps(mock_plan_dict)}\n```"}}
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        plan = generate_interview_plan(
+            resume_text="Resume",
+            job_title="Dev",
+            job_description="Desc",
+            api_key="test-nv-key",
+        )
+        self.assertEqual(len(plan.questions), 7)
+
+    @patch("requests.Session.post")
+    def test_question_generator_handles_invalid_json(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.ok = True
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": "This is plain text, not valid JSON."}}]
+        }
+        mock_post.return_value = mock_resp
+
+        with self.assertRaises(PlanValidationError):
+            generate_interview_plan(
+                resume_text="Resume",
+                job_title="Dev",
+                job_description="Desc",
+                api_key="test-nv-key",
+            )
+
+    @patch("requests.Session.post")
+    def test_question_generator_handles_too_few_questions(self, mock_post):
+        mock_plan_dict = {
+            "introduction": "Hello.",
+            "closing_statement": "Bye.",
+            "total_estimated_minutes": 25,
+            "questions": [
+                {
+                    "sequence_number": 1,
+                    "question_text": "Single question.",
+                    "category": "technical",
+                    "competency": "General",
+                    "expected_evidence": "Evidence.",
+                    "suggested_follow_up": "Followup.",
+                    "estimated_minutes": 5,
+                    "max_score": 10.0,
+                }
+            ],
+        }
+        mock_resp = MagicMock()
+        mock_resp.ok = True
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": json.dumps(mock_plan_dict)}}]
+        }
+        mock_post.return_value = mock_resp
+
+        with self.assertRaises(PlanValidationError):
+            generate_interview_plan(
+                resume_text="Resume",
+                job_title="Dev",
+                job_description="Desc",
+                api_key="test-nv-key",
+            )
+
+    @patch("requests.Session.post")
+    def test_question_generator_rate_limit_and_server_error(self, mock_post):
+        # 429 Rate Limit
+        mock_429 = MagicMock()
+        mock_429.ok = False
+        mock_429.status_code = 429
+        mock_429.text = "Rate limit exceeded"
+        mock_post.return_value = mock_429
+
+        from interviews.services.question_generator import AIServiceError
+        with self.assertRaises(AIServiceError) as cm:
+            generate_interview_plan("Resume", "Dev", "Desc", api_key="test-nv-key")
+        self.assertTrue(cm.exception.is_retryable)
+
+        # 503 Server Error
+        mock_503 = MagicMock()
+        mock_503.ok = False
+        mock_503.status_code = 503
+        mock_503.text = "Service unavailable"
+        mock_post.return_value = mock_503
+
+        with self.assertRaises(AIServiceError) as cm2:
+            generate_interview_plan("Resume", "Dev", "Desc", api_key="test-nv-key")
+        self.assertTrue(cm2.exception.is_retryable)
+
+    @patch("requests.Session.post")
+    def test_question_generator_empty_and_null_content(self, mock_post):
+        # Empty string content
+        mock_resp_empty = MagicMock()
+        mock_resp_empty.ok = True
+        mock_resp_empty.status_code = 200
+        mock_resp_empty.json.return_value = {
+            "choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+            "usage": {"completion_tokens": 10, "completion_tokens_details": {"reasoning_tokens": 10}}
+        }
+        mock_post.return_value = mock_resp_empty
+
+        with self.assertRaises(PlanValidationError) as cm_empty:
+            generate_interview_plan("Resume", "Dev", "Desc", api_key="test-nv-key")
+        self.assertIn("Nemotron response returned empty content", str(cm_empty.exception))
+
+        # Null content
+        mock_resp_null = MagicMock()
+        mock_resp_null.ok = True
+        mock_resp_null.status_code = 200
+        mock_resp_null.json.return_value = {
+            "choices": [{"message": {"content": None}, "finish_reason": "stop"}],
+            "usage": {"completion_tokens": 0}
+        }
+        mock_post.return_value = mock_resp_null
+
+        with self.assertRaises(PlanValidationError) as cm_null:
+            generate_interview_plan("Resume", "Dev", "Desc", api_key="test-nv-key")
+        self.assertIn("Nemotron response returned empty content", str(cm_null.exception))
+
+    @patch("requests.Session.post")
+    def test_question_generator_finish_reason_length(self, mock_post):
+        from interviews.services.question_generator import AIServiceError
+        mock_resp = MagicMock()
+        mock_resp.ok = True
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"completion_tokens": 3000, "completion_tokens_details": {"reasoning_tokens": 3000}}
+        }
+        mock_post.return_value = mock_resp
+
+        with self.assertRaises(AIServiceError) as cm:
+            generate_interview_plan("Resume", "Dev", "Desc", api_key="test-nv-key")
+        self.assertIn("finish_reason='length'", str(cm.exception))
+        self.assertFalse(cm.exception.is_retryable)
+
+    @patch("requests.Session.post")
+    def test_question_generator_refusal(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.ok = True
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": None, "refusal": "I cannot fulfill this request."}, "finish_reason": "stop"}]
+        }
+        mock_post.return_value = mock_resp
+
+        with self.assertRaises(PlanValidationError) as cm:
+            generate_interview_plan("Resume", "Dev", "Desc", api_key="test-nv-key")
+        self.assertIn("refused generation: I cannot fulfill this request.", str(cm.exception))
+
+    @patch("requests.Session.post")
+    def test_question_generator_unexpected_structure_and_missing_choices(self, mock_post):
+        # Missing choices key
+        mock_resp_no_choices = MagicMock()
+        mock_resp_no_choices.ok = True
+        mock_resp_no_choices.status_code = 200
+        mock_resp_no_choices.json.return_value = {"error": "unknown"}
+        mock_post.return_value = mock_resp_no_choices
+
+        with self.assertRaises(PlanValidationError) as cm_no_choices:
+            generate_interview_plan("Resume", "Dev", "Desc", api_key="test-nv-key")
+        self.assertIn("'choices' field is missing", str(cm_no_choices.exception))
+
+        # Root payload is not dict
+        mock_resp_list = MagicMock()
+        mock_resp_list.ok = True
+        mock_resp_list.status_code = 200
+        mock_resp_list.json.return_value = ["not", "a", "dict"]
+        mock_post.return_value = mock_resp_list
+
+        with self.assertRaises(PlanValidationError) as cm_not_dict:
+            generate_interview_plan("Resume", "Dev", "Desc", api_key="test-nv-key")
+        self.assertIn("root payload is not a JSON object", str(cm_not_dict.exception))
+
+        # Empty choices array
+        mock_resp_empty_choices = MagicMock()
+        mock_resp_empty_choices.ok = True
+        mock_resp_empty_choices.status_code = 200
+        mock_resp_empty_choices.json.return_value = {"choices": []}
+        mock_post.return_value = mock_resp_empty_choices
+
+        with self.assertRaises(PlanValidationError) as cm_empty_choices:
+            generate_interview_plan("Resume", "Dev", "Desc", api_key="test-nv-key")
+        self.assertIn("returned empty choices array", str(cm_empty_choices.exception))
 
     # 4. Generate Plan API Endpoint Tests
     def test_generate_plan_endpoint_success(self):
@@ -303,3 +520,46 @@ class Phase4ResumeAndQuestionGeneratorTests(TestCase):
         # Recruiter 2 tries to generate plan for Recruiter 1's interview
         resp = self.client.post(url, **self.r2_auth)
         self.assertEqual(resp.status_code, 404)
+
+    @patch("interviews.tasks.generate_interview_plan")
+    def test_generate_plan_task_success_persists_data(self, mock_gen_plan):
+        from operations.models import AsyncOperation
+        from interviews.tasks import generate_plan_task
+
+        self.candidate1.extracted_resume_text = "Python engineer."
+        self.candidate1.save()
+
+        mock_plan = GeneratedInterviewPlan(
+            introduction="Welcome.",
+            closing_statement="Good luck.",
+            total_estimated_minutes=28,
+            questions=[
+                GeneratedQuestion(
+                    sequence_number=i,
+                    question_text=f"Question {i}",
+                    category="technical",
+                    competency="Python",
+                    expected_evidence="Evidence",
+                    suggested_follow_up="Followup",
+                    estimated_minutes=3,
+                    max_score=10.0,
+                )
+                for i in range(1, 8)
+            ],
+        )
+        mock_gen_plan.return_value = mock_plan
+
+        op = AsyncOperation.objects.create(
+            user=self.recruiter1,
+            operation_type="interview_plan_generation",
+            status=AsyncOperation.STATUS_PENDING,
+        )
+
+        generate_plan_task(str(op.id), str(self.interview1.id))
+
+        op.refresh_from_db()
+        self.assertEqual(op.status, AsyncOperation.STATUS_SUCCEEDED)
+
+        self.interview1.refresh_from_db()
+        self.assertEqual(self.interview1.plan_data["introduction"], "Welcome.")
+        self.assertEqual(self.interview1.questions.count(), 7)

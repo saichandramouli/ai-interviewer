@@ -26,5 +26,8 @@ class SpeechProviderFactory:
         p_type = (provider_type or os.getenv("TTS_PROVIDER", "mock")).lower().strip()
         if p_type == "elevenlabs":
             return ElevenLabsTTSProvider()
+        elif p_type in ("nvidia_chatterbox", "chatterbox", "nvidia"):
+            from integrations.speech.tts.chatterbox import NVIDIAChatterboxTTSProvider
+            return NVIDIAChatterboxTTSProvider()
         return MockTTSProvider()
 

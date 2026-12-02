@@ -7,9 +7,9 @@ from rest_framework_simplejwt.views import (
     TokenVerifyView,
 )
 from config.views import HealthCheckView
-from candidates.views import CandidateViewSet
-from jobs.views import JobViewSet
-from interviews.views import InterviewViewSet
+from candidates.views import CandidateViewSet, AdminCandidateViewSet
+from jobs.views import JobViewSet, AdminJobViewSet
+from interviews.views import InterviewViewSet, AdminInterviewViewSet
 from operations.views import AsyncOperationViewSet
 from accounts.views import (
     CurrentUserView,
@@ -25,6 +25,10 @@ from interviews.candidate_views import (
     CandidateSubmitTurnView,
     CandidateSynthesizeSpeechView,
 )
+from interviews.webhook_views import (
+    MeetStreamLiveTranscriptWebhookView,
+    MeetStreamLifecycleWebhookView,
+)
 
 router = DefaultRouter()
 router.register(r'candidates', CandidateViewSet, basename='candidate')
@@ -33,6 +37,9 @@ router.register(r'interviews', InterviewViewSet, basename='interview')
 router.register(r'operations', AsyncOperationViewSet, basename='operation')
 router.register(r'admin/users', AdminUserManagementViewSet, basename='admin-user')
 router.register(r'admin/invitations', AdminInvitationViewSet, basename='admin-invitation')
+router.register(r'admin/candidates', AdminCandidateViewSet, basename='admin-candidate')
+router.register(r'admin/jobs', AdminJobViewSet, basename='admin-job')
+router.register(r'admin/interviews', AdminInterviewViewSet, basename='admin-interview')
 
 urlpatterns = [
     path('admin/', admin.site.urls),
@@ -55,6 +62,26 @@ urlpatterns = [
     path('api/v1/candidate/submit-turn/', CandidateSubmitTurnView.as_view(), name='candidate-submit-turn'),
     path('api/v1/candidate/synthesize-speech/', CandidateSynthesizeSpeechView.as_view(), name='candidate-synthesize-speech'),
 
+    # MeetStream Native Live Transcription Webhook
+    path(
+        'api/v1/interviews/meetstream/transcript/<uuid:interview_id>/<str:token>/',
+        MeetStreamLiveTranscriptWebhookView.as_view(),
+        name='meetstream-live-transcript'
+    ),
+    # MeetStream Lifecycle Webhook
+    path(
+        'api/v1/interviews/meetstream/events/<uuid:interview_id>/<str:token>/',
+        MeetStreamLifecycleWebhookView.as_view(),
+        name='meetstream-lifecycle-events'
+    ),
+
     # Core Resource Endpoints
     path('api/v1/', include(router.urls)),
 ]
+
+from django.conf import settings
+from django.conf.urls.static import static
+
+if settings.DEBUG:
+    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+

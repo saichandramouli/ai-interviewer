@@ -93,6 +93,18 @@ class Interview(models.Model):
     # Structured plan data (introduction, closing statement, plan metadata)
     plan_data = models.JSONField(default=dict, blank=True)
 
+    # MeetStream Live Integration Fields
+    meeting_url = models.URLField(max_length=500, blank=True, null=True)
+    meetstream_bot_id = models.CharField(max_length=255, blank=True, null=True, db_index=True)
+    meetstream_webhook_token = models.CharField(max_length=64, blank=True, null=True, db_index=True)
+    bot_status = models.CharField(
+        max_length=50,
+        default='idle',
+        db_index=True,
+    )
+    is_ai_speaking = models.BooleanField(default=False)
+    last_turn_processed = models.IntegerField(default=0)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -169,8 +181,12 @@ class TranscriptEntry(models.Model):
     )
     sequence_number = models.PositiveIntegerField()
     speaker = models.CharField(max_length=20, choices=SPEAKER_CHOICES)
+    speaker_name = models.CharField(max_length=150, blank=True, default='')
+    speaker_id = models.CharField(max_length=100, blank=True, default='')
     text = models.TextField()
     timestamp = models.DateTimeField()
+    turn_order = models.IntegerField(null=True, blank=True, db_index=True)
+    is_processed = models.BooleanField(default=False, db_index=True)
 
     class Meta:
         ordering = ['sequence_number']

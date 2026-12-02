@@ -76,22 +76,22 @@ export default function InterviewTranscriptViewer({ transcripts = [], loading = 
                     <User size={15} />
                   </div>
                 )}
-                <span style={{ fontWeight: 700, fontSize: '0.875rem', color: isAI ? '#a5b4fc' : '#6ee7b7' }}>
+                <span style={{ fontWeight: 700, fontSize: '0.875rem', color: isAI ? '#4338ca' : '#059669' }}>
                   {isAI ? 'AI Interviewer' : 'Candidate'}
                 </span>
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-faint)' }}>
+                <span style={{ fontSize: '0.75rem', color: '#64748b' }}>
                   (Turn #{entry.sequence_number})
                 </span>
               </div>
               {entry.timestamp && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.75rem', color: 'var(--text-faint)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.75rem', color: '#64748b' }}>
                   <Clock size={12} />
                   <span>{formatTimestamp(entry.timestamp)}</span>
                 </div>
               )}
             </div>
 
-            <p style={{ margin: 0, fontSize: '0.9375rem', color: '#fff', lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>
+            <p style={{ margin: 0, fontSize: '0.9375rem', color: '#0f172a', lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>
               {entry.text}
             </p>
           </div>

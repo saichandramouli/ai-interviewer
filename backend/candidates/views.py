@@ -1,7 +1,7 @@
-from rest_framework import viewsets, permissions, status
+from rest_framework import viewsets, permissions, status, filters
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from accounts.permissions import IsRecruiterUser
+from accounts.permissions import IsRecruiterUser, IsAdminUser
 from candidates.models import Candidate
 from candidates.serializers import CandidateListSerializer, CandidateDetailSerializer
 from candidates.services.resume_extractor import (
@@ -117,3 +117,52 @@ class CandidateViewSet(viewsets.ModelViewSet):
             },
             status=status.HTTP_202_ACCEPTED,
         )
+
+
+class AdminCandidateViewSet(viewsets.ModelViewSet):
+    """
+    Dedicated Admin-only endpoint for full CRUD, searching, filtering,
+    sorting, and paginating all candidates across the platform.
+    Strictly restricted to Admin users (is_staff or is_superuser).
+    """
+    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    filter_backends = [filters.SearchFilter, filters.OrderingFilter]
+    search_fields = ['full_name', 'email', 'phone_number', 'extracted_resume_text']
+    ordering_fields = ['created_at', 'updated_at', 'full_name', 'email', 'consent_status']
+    ordering = ['-created_at']
+
+    def get_queryset(self):
+        qs = Candidate.objects.all().select_related('created_by').prefetch_related('interviews')
+        consent_status = self.request.query_params.get('consent_status')
+        if consent_status:
+            qs = qs.filter(consent_status=consent_status)
+        has_resume = self.request.query_params.get('has_resume')
+        if has_resume is not None:
+            if has_resume.lower() in ['true', '1']:
+                qs = qs.exclude(resume='').exclude(resume__isnull=True)
+            elif has_resume.lower() in ['false', '0']:
+                qs = qs.filter(resume__in=['', None])
+        return qs
+
+    def get_serializer_class(self):
+        if self.action == 'list':
+            return CandidateListSerializer
+        return CandidateDetailSerializer
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    def destroy(self, request, *args, **kwargs):
+        candidate = self.get_object()
+        # Enforce historical safety check: prevent deletion if candidate has linked interviews
+        if candidate.interviews.exists():
+            return Response(
+                {
+                    "detail": f"Cannot delete candidate '{candidate.full_name}' because they have "
+                              f"{candidate.interviews.count()} associated interview record(s). "
+                              f"Historical interview, transcript, and evaluation data must be preserved."
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+

@@ -39,6 +39,7 @@ class TranscriptEntrySerializer(serializers.ModelSerializer):
 class InterviewListSerializer(serializers.ModelSerializer):
     candidate_name = serializers.ReadOnlyField(source='candidate.full_name')
     job_title = serializers.ReadOnlyField(source='job.title')
+    created_by_email = serializers.ReadOnlyField(source='created_by.email')
 
     class Meta:
         model = Interview
@@ -49,12 +50,16 @@ class InterviewListSerializer(serializers.ModelSerializer):
             'job',
             'job_title',
             'status',
+            'bot_status',
+            'meetstream_bot_id',
             'initiation_type',
             'scheduled_at',
             'timezone',
             'duration_limit_seconds',
             'started_at',
             'ended_at',
+            'created_by',
+            'created_by_email',
             'created_at',
             'updated_at',
         ]
@@ -64,6 +69,10 @@ class InterviewListSerializer(serializers.ModelSerializer):
 class InterviewDetailSerializer(serializers.ModelSerializer):
     candidate_name = serializers.ReadOnlyField(source='candidate.full_name')
     job_title = serializers.ReadOnlyField(source='job.title')
+    created_by_email = serializers.ReadOnlyField(source='created_by.email')
+    candidate_profile = serializers.SerializerMethodField()
+    job_profile = serializers.SerializerMethodField()
+    evaluation_summary = serializers.SerializerMethodField()
 
     class Meta:
         model = Interview
@@ -74,6 +83,9 @@ class InterviewDetailSerializer(serializers.ModelSerializer):
             'job',
             'job_title',
             'status',
+            'bot_status',
+            'meetstream_bot_id',
+            'meeting_url',
             'initiation_type',
             'scheduled_at',
             'timezone',
@@ -83,10 +95,57 @@ class InterviewDetailSerializer(serializers.ModelSerializer):
             'provider_call_id',
             'plan_data',
             'created_by',
+            'created_by_email',
+            'candidate_profile',
+            'job_profile',
+            'evaluation_summary',
             'created_at',
             'updated_at',
         ]
         read_only_fields = ['id', 'created_by', 'created_at', 'updated_at']
+
+    def get_candidate_profile(self, obj):
+        if not obj.candidate:
+            return None
+        return {
+            'id': str(obj.candidate.id),
+            'full_name': obj.candidate.full_name,
+            'email': obj.candidate.email,
+            'phone_number': obj.candidate.phone_number,
+            'resume': obj.candidate.resume.url if obj.candidate.resume else None,
+            'extracted_resume_text': obj.candidate.extracted_resume_text,
+            'consent_status': obj.candidate.consent_status,
+        }
+
+    def get_job_profile(self, obj):
+        if not obj.job:
+            return None
+        return {
+            'id': str(obj.job.id),
+            'title': obj.job.title,
+            'description': obj.job.description,
+            'required_skills': obj.job.required_skills,
+            'experience_requirements': obj.job.experience_requirements,
+            'is_active': obj.job.is_active,
+        }
+
+    def get_evaluation_summary(self, obj):
+        if not hasattr(obj, 'evaluation'):
+            return None
+        ev = obj.evaluation
+        return {
+            'id': str(ev.id),
+            'evaluation_status': ev.evaluation_status,
+            'review_status': ev.review_status,
+            'overall_score': ev.overall_score,
+            'competency_scores': ev.competency_scores,
+            'strengths': ev.strengths,
+            'improvement_areas': ev.improvement_areas,
+            'evidence_summary': ev.evidence_summary,
+            'error_message': ev.error_message,
+            'recruiter_notes': ev.recruiter_notes,
+            'final_decision': ev.final_decision,
+        }
 
     def validate(self, attrs):
         request = self.context.get('request')
