@@ -6,7 +6,7 @@ Phase 4D resolved the two regressions identified in the recruiter workflow audit
 1. **Candidate Profile Route Separation**: The route `/candidates/:id` previously pointed to `CandidateFormPage.jsx` in creation mode with blank inputs. It now mounts a dedicated, read-only Enterprise Slate [`CandidateDetailPage.jsx`](file:///c:/Users/Sai%20chandra%20Mouli/Desktop/ai-interviewer/frontend/src/pages/CandidateDetailPage.jsx) that retrieves the selected candidate from the backend API, displaying contact information, consent status, and extracted resume contents.
 2. **Resume Extraction Polling Error Handling**: In [`CandidatesPage.jsx`](file:///c:/Users/Sai%20chandra%20Mouli/Desktop/ai-interviewer/frontend/src/pages/CandidatesPage.jsx), network exceptions or connection drops during the 2,000 ms `/operations/:operation_id/` polling loop now explicitly clear the interval, reset the extraction loading indicator, and present a recruiter-facing error alert instead of silently halting.
 
----
+--- 
 
 ## 2. Files Modified & Created
 
