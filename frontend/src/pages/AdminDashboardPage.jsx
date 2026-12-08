@@ -14,6 +14,8 @@ import {
   ArrowUpRight,
   ShieldCheck,
   CheckCircle,
+  Briefcase,
+  UserCheck2,
 } from 'lucide-react';
 
 export default function AdminDashboardPage() {
@@ -24,9 +26,13 @@ export default function AdminDashboardPage() {
     usedInvitations: 0,
     expiredInvitations: 0,
     revokedInvitations: 0,
+    totalCandidates: 0,
+    totalJobs: 0,
+    totalInterviews: 0,
   });
   const [recentUsers, setRecentUsers] = useState([]);
   const [recentInvitations, setRecentInvitations] = useState([]);
+  const [recentInterviews, setRecentInterviews] = useState([]);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
   const [error, setError] = useState('');
@@ -41,13 +47,20 @@ export default function AdminDashboardPage() {
     setLoading(true);
     setError('');
     try {
-      const [usersResp, invResp] = await Promise.all([
+      const [usersResp, invResp, candResp, jobsResp, intResp] = await Promise.all([
         api.get('/admin/users/'),
         api.get('/admin/invitations/'),
+        api.get('/admin/candidates/?page=1'),
+        api.get('/admin/jobs/?page=1'),
+        api.get('/admin/interviews/?page=1'),
       ]);
 
       const users = usersResp.data.results || (Array.isArray(usersResp.data) ? usersResp.data : []);
       const invs = invResp.data.results || (Array.isArray(invResp.data) ? invResp.data : []);
+      const interviews = intResp.data.results || (Array.isArray(intResp.data) ? intResp.data : []);
+      const totalCandidates = candResp.data.count !== undefined ? candResp.data.count : (Array.isArray(candResp.data) ? candResp.data.length : 0);
+      const totalJobs = jobsResp.data.count !== undefined ? jobsResp.data.count : (Array.isArray(jobsResp.data) ? jobsResp.data.length : 0);
+      const totalInterviews = intResp.data.count !== undefined ? intResp.data.count : interviews.length;
 
       // Calculate recruiter metrics
       const recruiters = users.filter((u) => u.role === 'recruiter');
@@ -65,10 +78,14 @@ export default function AdminDashboardPage() {
         usedInvitations: usedInvs.length,
         expiredInvitations: expiredInvs.length,
         revokedInvitations: revokedInvs.length,
+        totalCandidates,
+        totalJobs,
+        totalInterviews,
       });
 
       setRecentUsers(recruiters.slice(0, 5));
       setRecentInvitations(invs.slice(0, 5));
+      setRecentInterviews(interviews.slice(0, 5));
     } catch (err) {
       setError(err.response?.data?.detail || 'Failed to load administrator metrics.');
     } finally {
@@ -146,10 +163,10 @@ export default function AdminDashboardPage() {
   }
 
   const statCards = [
-    { label: 'Total Registered Recruiters', value: metrics.totalRecruiters, icon: Users, color: '#6366f1' },
-    { label: 'Active Recruiters', value: metrics.activeRecruiters, icon: UserCheck, color: '#10b981' },
-    { label: 'Pending Invitations', value: metrics.pendingInvitations, icon: Mail, color: '#06b6d4' },
-    { label: 'Used / Expired Invitations', value: `${metrics.usedInvitations} / ${metrics.expiredInvitations}`, icon: Clock, color: '#f59e0b' },
+    { label: 'Total Candidates', value: metrics.totalCandidates, icon: Users, color: '#3b82f6', link: '/admin/candidates' },
+    { label: 'Job Postings', value: metrics.totalJobs, icon: Briefcase, color: '#8b5cf6', link: '/admin/jobs' },
+    { label: 'Interview Sessions', value: metrics.totalInterviews, icon: Clock, color: '#ec4899' },
+    { label: 'Registered Recruiters', value: metrics.totalRecruiters, icon: UserCheck, color: '#10b981', link: '/admin/users' },
   ];
 
   return (
@@ -275,7 +292,17 @@ export default function AdminDashboardPage() {
         {statCards.map((card) => {
           const Icon = card.icon;
           return (
-            <div key={card.label} className="glass-panel" style={{ padding: '24px' }}>
+            <Link
+              key={card.label}
+              to={card.link}
+              className="glass-panel"
+              style={{
+                padding: '24px',
+                textDecoration: 'none',
+                display: 'block',
+                transition: 'transform 0.15s ease, box-shadow 0.15s ease',
+              }}
+            >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                 <div
                   style={{
@@ -291,12 +318,13 @@ export default function AdminDashboardPage() {
                 >
                   <Icon size={22} />
                 </div>
+                <ArrowUpRight size={18} style={{ color: '#94a3b8' }} />
               </div>
               <div style={{ marginTop: '18px' }}>
                 <span style={{ fontSize: '0.8125rem', color: 'var(--text-muted, #4B5563)', fontWeight: 600 }}>{card.label}</span>
                 <div style={{ fontSize: '1.875rem', fontWeight: 800, color: '#111827', marginTop: '4px' }}>{card.value}</div>
               </div>
-            </div>
+            </Link>
           );
         })}
       </div>
@@ -433,6 +461,102 @@ export default function AdminDashboardPage() {
             </div>
           )}
         </div>
+      </div>
+
+      {/* Platform Interview Sessions */}
+      <div className="glass-panel" style={{ padding: '24px', marginTop: '28px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+          <div>
+            <h3 style={{ fontSize: '1.125rem', fontWeight: 700, color: 'var(--text-heading, #1F2937)' }}>
+              Platform Interview Sessions
+            </h3>
+            <p style={{ fontSize: '0.8125rem', color: 'var(--text-muted, #4B5563)', margin: '2px 0 0 0' }}>
+              All technical interview sessions, MeetStream bot executions, questions, and transcript records.
+            </p>
+          </div>
+        </div>
+
+        {recentInterviews.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: '30px 0', color: 'var(--text-faint, #6B7280)' }}>
+            No interview sessions recorded yet.
+          </div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Candidate</th>
+                  <th>Job Title</th>
+                  <th>Interview Status</th>
+                  <th>MeetStream Bot</th>
+                  <th>Concluded</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recentInterviews.map((intv) => (
+                  <tr key={intv.id}>
+                    <td>
+                      <div style={{ fontWeight: 600, color: 'var(--text-main, #111827)' }}>
+                        {intv.candidate_name || 'Candidate'}
+                      </div>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-faint, #6B7280)' }}>
+                        ID: {intv.id}
+                      </div>
+                    </td>
+                    <td>
+                      <div style={{ fontWeight: 500, color: 'var(--text-main, #111827)' }}>
+                        {intv.job_title || 'N/A'}
+                      </div>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-faint, #6B7280)' }}>
+                        By: {intv.created_by_email || 'Recruiter'}
+                      </div>
+                    </td>
+                    <td>
+                      <span
+                        className={`badge ${
+                          intv.status === 'completed'
+                            ? 'badge-completed'
+                            : intv.status === 'failed'
+                            ? 'badge-failed'
+                            : 'badge-draft'
+                        }`}
+                      >
+                        {intv.status}
+                      </span>
+                    </td>
+                    <td>
+                      <span
+                        className="badge"
+                        style={{
+                          background: intv.bot_status === 'done' ? '#e0e7ff' : '#fef3c7',
+                          color: intv.bot_status === 'done' ? '#4338ca' : '#b45309',
+                          fontSize: '0.75rem',
+                          fontWeight: 600,
+                        }}
+                      >
+                        {intv.bot_status || 'none'}
+                      </span>
+                    </td>
+                    <td style={{ fontSize: '0.8125rem', color: 'var(--text-muted, #4B5563)' }}>
+                      {new Date(intv.updated_at || intv.created_at).toLocaleString()}
+                    </td>
+                    <td>
+                      <Link
+                        to={`/admin/interviews/${intv.id}`}
+                        className="btn btn-secondary"
+                        style={{ padding: '6px 12px', fontSize: '0.8125rem', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        <span>View Details</span>
+                        <ArrowUpRight size={14} />
+                      </Link>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );

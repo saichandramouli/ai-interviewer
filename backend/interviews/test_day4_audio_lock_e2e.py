@@ -183,9 +183,10 @@ class TestDay4AudioPipelinePacingAndAck:
         consumer.interview_id = str(day4_interview.id)
         consumer.bot_id = day4_interview.meetstream_bot_id
         consumer._active_playback_id = pid
+        consumer._register_playback_tracker(pid, 1)
 
-        await consumer.receive(text_data=json.dumps({"command": "sendaudio", "bot_id": consumer.bot_id, "status": "sent"}))
-        await consumer.receive(text_data=json.dumps({"command": "sendaudio", "bot_id": consumer.bot_id, "status": "failed"}))
+        await consumer.receive(text_data=json.dumps({"command": "sendaudio", "bot_id": consumer.bot_id, "playback_id": pid, "status": "sent"}))
+        await consumer.receive(text_data=json.dumps({"command": "sendaudio", "bot_id": consumer.bot_id, "playback_id": pid, "status": "failed"}))
 
         evt = await sync_to_async(InterviewEvent.objects.get)(
             interview=day4_interview,

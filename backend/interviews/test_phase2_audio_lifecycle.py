@@ -5,6 +5,8 @@ import struct
 import uuid
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
+from asgiref.sync import sync_to_async
+from django.test import override_settings
 from django.utils import timezone
 from channels.testing import WebsocketCommunicator
 
@@ -119,7 +121,8 @@ class TestAudioPacing:
         chunk_3 = base64.b64encode(generate_pcm16_bytes(14400)).decode("ascii")
         durations = [0.250, 0.250, 0.150]
 
-        with patch.object(consumer, "send_audio_chunk", side_effect=fake_send_audio), \
+        with override_settings(MEETSTREAM_AUDIO_PACING_FACTOR=0.80), \
+             patch.object(consumer, "send_audio_chunk", side_effect=fake_send_audio), \
              patch.object(consumer, "_monotonic_time", side_effect=lambda: fake_now[0]), \
              patch("interviews.consumers.asyncio.wait_for", side_effect=fake_wait_for):
             res = await consumer.stream_audio_chunks(
@@ -173,9 +176,11 @@ class TestAudioPacing:
         consumer.send = AsyncMock()
 
         sent_indices = []
+        first_chunk_sent = asyncio.Event()
 
         async def record_chunk(b64_chunk):
             sent_indices.append(len(sent_indices))
+            first_chunk_sent.set()
             return True
 
         chunk = base64.b64encode(generate_pcm16_bytes(24000)).decode("ascii")
@@ -183,10 +188,17 @@ class TestAudioPacing:
             task = asyncio.create_task(
                 consumer.stream_audio_chunks([chunk, chunk, chunk], chunk_durations=[0.5, 0.5, 0.5])
             )
-            # Yield just enough for chunk 0 to send and pacing wait before chunk 1 to begin
-            await asyncio.sleep(0.02)
-            await consumer.interrupt_playback()
-            res = await task
+            try:
+                await asyncio.wait_for(first_chunk_sent.wait(), timeout=5.0)
+                await consumer.interrupt_playback()
+                res = await asyncio.wait_for(task, timeout=5.0)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
 
         assert res["delivered"] == 1
         assert res["interrupted"] is True
@@ -435,9 +447,9 @@ class TestBargeInAndInterruptions:
         consumer.bot_id = interview_fixture.meetstream_bot_id
         consumer.send = AsyncMock()
 
-        pid = await asyncio.to_thread(
-            TranscriptProcessingService._create_playback_event, interview_fixture, 1
-        )
+        pid = await sync_to_async(
+            TranscriptProcessingService._create_playback_event, thread_sensitive=True
+        )(interview_fixture, 1)
         # Interrupt arrives BEFORE meetstream.audio.stream is dispatched
         await consumer.meetstream_audio_interrupt({"type": "meetstream.audio.interrupt", "playback_id": pid})
 

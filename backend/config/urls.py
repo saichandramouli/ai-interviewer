@@ -1,12 +1,17 @@
 from django.contrib import admin
-from django.urls import path, include
+from django.urls import path, include, re_path
 from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import (
     TokenObtainPairView,
     TokenRefreshView,
     TokenVerifyView,
 )
-from config.views import HealthCheckView
+from config.views import (
+    HealthCheckView,
+    serve_frontend_asset,
+    serve_frontend_root_file,
+    serve_frontend_spa,
+)
 from candidates.views import CandidateViewSet, AdminCandidateViewSet
 from jobs.views import JobViewSet, AdminJobViewSet
 from interviews.views import InterviewViewSet, AdminInterviewViewSet
@@ -84,4 +89,11 @@ from django.conf.urls.static import static
 
 if settings.DEBUG:
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+
+# Explicit React SPA & asset routes (mounted after all API, webhook, admin, and media routes)
+urlpatterns += [
+    re_path(r'^assets/(?P<path>.+)$', serve_frontend_asset, name='frontend-assets'),
+    path('vite.svg', serve_frontend_root_file, {'filename': 'vite.svg'}, name='frontend-vite-svg'),
+    re_path(r'^interview/session/?$', serve_frontend_spa, name='frontend-candidate-session'),
+]
 

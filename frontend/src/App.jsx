@@ -7,6 +7,9 @@ import LoginPage from './pages/LoginPage';
 import RegisterPage from './pages/RegisterPage';
 import DashboardPage from './pages/DashboardPage';
 import AdminDashboardPage from './pages/AdminDashboardPage';
+import AdminCandidatesPage from './pages/AdminCandidatesPage';
+import AdminJobsPage from './pages/AdminJobsPage';
+import AdminInterviewDetailPage from './pages/AdminInterviewDetailPage';
 import CandidatesPage from './pages/CandidatesPage';
 import CandidateFormPage from './pages/CandidateFormPage';
 import CandidateDetailPage from './pages/CandidateDetailPage';
@@ -152,6 +155,30 @@ export default function App() {
               element={
                 <AdminRoute>
                   <AdminDashboardPage />
+                </AdminRoute>
+              }
+            />
+            <Route
+              path="/admin/candidates"
+              element={
+                <AdminRoute>
+                  <AdminCandidatesPage />
+                </AdminRoute>
+              }
+            />
+            <Route
+              path="/admin/jobs"
+              element={
+                <AdminRoute>
+                  <AdminJobsPage />
+                </AdminRoute>
+              }
+            />
+            <Route
+              path="/admin/interviews/:id"
+              element={
+                <AdminRoute>
+                  <AdminInterviewDetailPage />
                 </AdminRoute>
               }
             />

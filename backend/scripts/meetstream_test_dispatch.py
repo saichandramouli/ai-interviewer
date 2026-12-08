@@ -107,6 +107,11 @@ def validate_interview_obj_for_dispatch(interview: Optional[Interview]) -> Tuple
             False,
             "Candidate consent timestamp (consent_recorded_at) is missing; verifiable consent is required before dispatch.",
         )
+    if not (candidate.consent_method or "").strip():
+        return (
+            False,
+            "Candidate consent method (consent_method) is missing or blank; verifiable consent is required before dispatch.",
+        )
 
     # D. Interview questions check
     if not interview.questions.exists():

@@ -11,8 +11,11 @@ import {
   CheckCircle,
   Clock,
   UserCheck,
+  Edit2,
+  X,
+  Upload,
 } from 'lucide-react';
-import { PageHeader, Card, Button, Badge, DataTable, Input } from '../components/ui';
+import { PageHeader, Card, Button, Badge, DataTable, Input, Modal } from '../components/ui';
 
 export default function CandidatesPage() {
   const navigate = useNavigate();
@@ -22,6 +25,19 @@ export default function CandidatesPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [extractingId, setExtractingId] = useState(null);
   const [operationMsg, setOperationMsg] = useState('');
+
+  // Edit Candidate Modal state
+  const [editCandidate, setEditCandidate] = useState(null);
+  const [editFormData, setEditFormData] = useState({
+    full_name: '',
+    email: '',
+    phone_number: '',
+    consent_status: 'pending',
+    consent_method: '',
+    resumeFile: null,
+  });
+  const [editLoading, setEditLoading] = useState(false);
+  const [editError, setEditError] = useState('');
 
   // Ref to hold active interval timer for safe cleanup on unmount
   const pollIntervalRef = useRef(null);
@@ -88,6 +104,81 @@ export default function CandidatesPage() {
     } catch (err) {
       setExtractingId(null);
       setError(err.response?.data?.detail || 'Failed to dispatch extraction task.');
+    }
+  };
+
+  const handleFileChange = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      const ext = file.name.split('.').pop().toLowerCase();
+      if (!['pdf', 'docx'].includes(ext)) {
+        setEditError('Allowed file formats are .pdf and .docx only.');
+        return;
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        setEditError('Resume file size cannot exceed 10 MB.');
+        return;
+      }
+      setEditError('');
+      setEditFormData((prev) => ({ ...prev, resumeFile: file }));
+    }
+  };
+
+  const openEditModal = (c) => {
+    setEditCandidate(c);
+    setEditFormData({
+      full_name: c.full_name || '',
+      email: c.email || '',
+      phone_number: c.phone_number || '',
+      consent_status: c.consent_status || 'pending',
+      consent_method: c.consent_method || '',
+      resumeFile: null,
+    });
+    setEditError('');
+  };
+
+  const handleEditSubmit = async (e) => {
+    e.preventDefault();
+    if (!editCandidate) return;
+    if (!editFormData.full_name.trim() || !editFormData.email.trim()) {
+      setEditError('Full name and email are required.');
+      return;
+    }
+    setEditLoading(true);
+    setEditError('');
+
+    const body = new FormData();
+    body.append('full_name', editFormData.full_name.trim());
+    body.append('email', editFormData.email.trim());
+    body.append('phone_number', editFormData.phone_number.trim());
+    body.append('consent_status', editFormData.consent_status);
+    body.append('consent_method', editFormData.consent_method.trim());
+    if (editFormData.resumeFile) {
+      body.append('resume', editFormData.resumeFile);
+    }
+
+    try {
+      const resp = await api.patch(`/candidates/${editCandidate.id}/`, body, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      });
+      setOperationMsg(`Candidate '${editFormData.full_name.trim()}' updated successfully.`);
+      // Smooth in-place state update without full reload
+      setCandidates((prev) =>
+        prev.map((item) => (item.id === editCandidate.id ? { ...item, ...resp.data } : item))
+      );
+      setEditCandidate(null);
+    } catch (err) {
+      const detail = err.response?.data;
+      if (typeof detail === 'object') {
+        const firstErr = Object.entries(detail)
+          .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(' ') : v}`)
+          .join(', ');
+        setEditError(firstErr || 'Failed to update candidate.');
+      } else {
+        setEditError(err.response?.data?.detail || 'Failed to update candidate.');
+      }
+    } finally {
+      setEditLoading(false);
     }
   };
 
@@ -158,19 +249,31 @@ export default function CandidatesPage() {
     {
       header: 'Action',
       render: (row) => (
-        <Link
-          to={`/candidates/${row.id}`}
-          style={{
-            color: 'var(--primary-accent, #2563eb)',
-            fontWeight: 600,
-            fontSize: 'var(--text-xs, 0.75rem)',
-            textDecoration: 'none',
-          }}
-          onMouseEnter={(e) => (e.currentTarget.style.textDecoration = 'underline')}
-          onMouseLeave={(e) => (e.currentTarget.style.textDecoration = 'none')}
-        >
-          View Details
-        </Link>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => openEditModal(row)}
+            icon={Edit2}
+            title="Edit candidate profile"
+          >
+            Edit
+          </Button>
+          <Link
+            to={`/candidates/${row.id}`}
+            style={{
+              color: 'var(--primary-accent, #2563eb)',
+              fontWeight: 600,
+              fontSize: 'var(--text-xs, 0.75rem)',
+              textDecoration: 'none',
+              marginLeft: '4px',
+            }}
+            onMouseEnter={(e) => (e.currentTarget.style.textDecoration = 'underline')}
+            onMouseLeave={(e) => (e.currentTarget.style.textDecoration = 'none')}
+          >
+            View Details
+          </Link>
+        </div>
       ),
     },
   ];
@@ -325,6 +428,121 @@ export default function CandidatesPage() {
           />
         )}
       </Card>
+
+      {/* Edit Candidate Modal */}
+      {editCandidate && (
+        <Modal
+          isOpen={Boolean(editCandidate)}
+          onClose={() => setEditCandidate(null)}
+          title={`Edit Candidate: ${editCandidate.full_name}`}
+          maxWidth="560px"
+        >
+          <form onSubmit={handleEditSubmit}>
+            {editError && (
+              <div
+                style={{
+                  padding: '10px 14px',
+                  backgroundColor: 'var(--danger-bg, #fef2f2)',
+                  border: '1px solid var(--danger-border, #fecaca)',
+                  color: 'var(--danger-text, #991b1b)',
+                  borderRadius: 'var(--radius-sm, 6px)',
+                  fontSize: 'var(--text-xs, 0.8125rem)',
+                  marginBottom: '16px',
+                }}
+              >
+                {editError}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <Input
+                label="Full Name *"
+                value={editFormData.full_name}
+                onChange={(e) => setEditFormData({ ...editFormData, full_name: e.target.value })}
+                required
+              />
+
+              <Input
+                label="Email Address *"
+                type="email"
+                value={editFormData.email}
+                onChange={(e) => setEditFormData({ ...editFormData, email: e.target.value })}
+                required
+              />
+
+              <Input
+                label="Phone Number"
+                value={editFormData.phone_number}
+                onChange={(e) => setEditFormData({ ...editFormData, phone_number: e.target.value })}
+              />
+
+              <div>
+                <label style={{ display: 'block', fontSize: 'var(--text-xs, 0.8125rem)', fontWeight: 500, color: 'var(--text-main, #334155)', marginBottom: '4px' }}>
+                  Consent Status
+                </label>
+                <select
+                  value={editFormData.consent_status}
+                  onChange={(e) => setEditFormData({ ...editFormData, consent_status: e.target.value })}
+                  style={{
+                    width: '100%',
+                    padding: '8px 12px',
+                    border: '1px solid var(--border-subtle, #cbd5e1)',
+                    borderRadius: 'var(--radius-sm, 6px)',
+                    fontSize: 'var(--text-sm, 0.875rem)',
+                    backgroundColor: '#ffffff',
+                  }}
+                >
+                  <option value="pending">Pending</option>
+                  <option value="granted">Granted</option>
+                  <option value="withdrawn">Withdrawn</option>
+                </select>
+              </div>
+
+              <Input
+                label="Consent Recording Method"
+                value={editFormData.consent_method}
+                onChange={(e) => setEditFormData({ ...editFormData, consent_method: e.target.value })}
+              />
+
+              <div>
+                <label style={{ display: 'block', fontSize: 'var(--text-xs, 0.8125rem)', fontWeight: 500, color: 'var(--text-main, #334155)', marginBottom: '4px' }}>
+                  Replace Resume Document (.pdf or .docx, max 10MB)
+                </label>
+                {editCandidate.resume && (
+                  <div style={{ fontSize: 'var(--text-xs, 0.75rem)', color: 'var(--text-muted, #64748b)', marginBottom: '6px' }}>
+                    Current resume attached. Uploading a new file will replace it.
+                  </div>
+                )}
+                <input
+                  type="file"
+                  accept=".pdf,.docx"
+                  onChange={handleFileChange}
+                  style={{
+                    display: 'block',
+                    width: '100%',
+                    fontSize: 'var(--text-sm, 0.875rem)',
+                    color: 'var(--text-muted, #64748b)',
+                  }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '16px' }}>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={() => setEditCandidate(null)}
+                  disabled={editLoading}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" variant="primary" loading={editLoading}>
+                  Save Changes
+                </Button>
+              </div>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

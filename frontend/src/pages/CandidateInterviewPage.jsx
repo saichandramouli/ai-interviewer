@@ -67,14 +67,19 @@ export default function CandidateInterviewPage() {
         }
 
         setSession(data);
+        const isConsentOnly = Boolean(data.consent_only || data.interview_mode === 'meetstream');
         if (data.status === 'completed') {
           setStep('completed');
         } else if (data.candidate.consent_status === 'granted') {
-          setStep('interview');
-          // If already in progress, set latest message
-          const lastAi = data.transcripts.filter((t) => t.speaker === 'ai').slice(-1)[0];
-          if (lastAi) {
-            setCurrentMessage(lastAi.text);
+          if (isConsentOnly) {
+            setStep('consent_confirmed');
+          } else {
+            setStep('interview');
+            // If already in progress, set latest message
+            const lastAi = data.transcripts.filter((t) => t.speaker === 'ai').slice(-1)[0];
+            if (lastAi) {
+              setCurrentMessage(lastAi.text);
+            }
           }
         } else {
           setStep('disclosure');
@@ -112,6 +117,7 @@ export default function CandidateInterviewPage() {
     setSubmittingConsent(true);
     setError(null);
     const activeToken = getActiveToken();
+    const isConsentOnly = Boolean(session?.consent_only || session?.interview_mode === 'meetstream');
 
     try {
       const resp = await fetch('/api/v1/candidate/consent/', {
@@ -122,7 +128,9 @@ export default function CandidateInterviewPage() {
         },
         body: JSON.stringify({
           consent_granted: true,
-          consent_method: 'Candidate Web Portal Form',
+          consent_method: isConsentOnly
+            ? 'Candidate Web Portal Consent Form (MeetStream)'
+            : 'Candidate Web Portal Form',
         }),
       });
 
@@ -133,7 +141,26 @@ export default function CandidateInterviewPage() {
         return;
       }
 
-      // Request microphone permission immediately after consent
+      setSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              candidate: {
+                ...prev.candidate,
+                consent_status: data.status || 'granted',
+                consent_recorded_at: data.consent_recorded_at,
+              },
+            }
+          : prev
+      );
+
+      if (isConsentOnly) {
+        setSubmittingConsent(false);
+        setStep('consent_confirmed');
+        return;
+      }
+
+      // Request microphone permission immediately after consent for browser-portal interviews
       await requestMicrophonePermission();
       // Start the interview
       await handleStartInterview();
@@ -382,9 +409,19 @@ export default function CandidateInterviewPage() {
               
               <h3 style={{ fontSize: '1.05rem', color: '#f8fafc', marginTop: '1.25rem' }}>Important Information</h3>
               <ul style={{ paddingLeft: '1.25rem', margin: '0.5rem 0 1.25rem' }}>
-                <li>This interview uses speech recognition (Deepgram) and AI dialogue synthesis (NVIDIA Nemotron).</li>
-                <li>Your spoken answers will be transcribed into text and evaluated against job-related competencies.</li>
-                <li><strong>Privacy Assurance:</strong> Audio recordings are used only for real-time transcription and are immediately discarded. No permanent audio files are stored.</li>
+                {session?.consent_only ? (
+                  <>
+                    <li>This interview is conducted by an AI voice interviewer using live meeting audio processing and speech transcription (MeetStream) and AI dialogue/speech generation (NVIDIA).</li>
+                    <li>Your spoken responses will be transcribed into text and evaluated against job-related competencies.</li>
+                    <li>Audio and transcript data are processed to conduct the interview and generate your evaluation.</li>
+                  </>
+                ) : (
+                  <>
+                    <li>This interview uses speech recognition and AI dialogue synthesis (NVIDIA Nemotron).</li>
+                    <li>Your spoken answers will be transcribed into text and evaluated against job-related competencies.</li>
+                    <li><strong>Privacy Assurance:</strong> Audio recordings are used only for real-time transcription and are immediately discarded. No permanent audio files are stored.</li>
+                  </>
+                )}
                 <li>Maximum interview duration: <strong>{session.disclosure.duration_limit_minutes} minutes</strong>.</li>
               </ul>
 
@@ -419,9 +456,30 @@ export default function CandidateInterviewPage() {
                   cursor: consentChecked && !submittingConsent ? 'pointer' : 'not-allowed',
                 }}
               >
-                {submittingConsent ? 'Recording Consent & Connecting...' : 'Grant Consent & Enter Interview'}
+                {submittingConsent
+                  ? (session?.consent_only ? 'Recording Consent...' : 'Recording Consent & Connecting...')
+                  : (session?.consent_only ? 'Grant Consent' : 'Grant Consent & Enter Interview')}
               </button>
             </div>
+          </div>
+        )}
+
+        {step === 'consent_confirmed' && (
+          <div style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: '0.75rem', padding: '2.5rem', maxWidth: '580px', width: '100%', textAlign: 'center' }}>
+            <h2 style={{ fontSize: '1.5rem', fontWeight: 600, marginBottom: '0.75rem', color: '#10b981' }}>
+              Consent Recorded
+            </h2>
+            <p style={{ color: '#cbd5e1', lineHeight: 1.6, marginBottom: '1rem' }}>
+              Thank you, <strong>{session?.candidate?.name}</strong>. Your consent for the <strong>{session?.job?.title}</strong> AI voice interview has been recorded.
+            </p>
+            {session?.candidate?.consent_recorded_at && (
+              <p style={{ color: '#94a3b8', fontSize: '0.875rem', marginBottom: '1rem' }}>
+                Recorded at: {new Date(session.candidate.consent_recorded_at).toLocaleString()}
+              </p>
+            )}
+            <p style={{ color: '#94a3b8', fontSize: '0.875rem' }}>
+              No browser microphone session was started here. Please join the scheduled Google Meet link at your interview time. You may safely close this window.
+            </p>
           </div>
         )}
 

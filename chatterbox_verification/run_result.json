@@ -1,0 +1,11 @@
+{
+  "success": true,
+  "timestamp": "2026-11-21T05:35:46.639019+00:00",
+  "requests_made": 1,
+  "credits_consumed": true,
+  "audio_file": "chatterbox_verification\\output\\test_audio.wav",
+  "file_size_bytes": 129258,
+  "audio_format": "WAV (raw PCM wrapped: 22050Hz, 16-bit mono)",
+  "duration_seconds": 2.93,
+  "error": null
+}

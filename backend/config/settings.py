@@ -213,6 +213,15 @@ MEETSTREAM_TURN_LOCK_TTL_SECONDS = int(os.getenv('MEETSTREAM_TURN_LOCK_TTL_SECON
 MEETSTREAM_TURN_LOCK_REQUIRE_REDIS = os.getenv('MEETSTREAM_TURN_LOCK_REQUIRE_REDIS', 'True').lower() in ('true', '1')
 MEETSTREAM_AUDIO_PACING_FACTOR = float(os.getenv('MEETSTREAM_AUDIO_PACING_FACTOR', '0.80'))
 MEETSTREAM_CANDIDATE_DEBOUNCE_SECONDS = float(os.getenv('MEETSTREAM_CANDIDATE_DEBOUNCE_SECONDS', '0.8'))
+MEETSTREAM_WS_ALLOW_MISSING_ORIGIN = os.getenv('MEETSTREAM_WS_ALLOW_MISSING_ORIGIN', 'True').lower() in ('true', '1')
+WS_ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        'WS_ALLOWED_ORIGINS',
+        'http://127.0.0.1:8001,http://localhost:8001,http://127.0.0.1:5173,http://localhost:5173',
+    ).split(',')
+    if origin.strip() and origin.strip() != '*'
+]
 
 # Nemotron Dialogue Latency Configuration
 NEMOTRON_TIMEOUT_SECONDS = float(os.getenv('NEMOTRON_TIMEOUT_SECONDS', '20.0'))
@@ -289,3 +298,67 @@ EMAIL_USE_TLS = os.getenv('EMAIL_USE_TLS', 'True').lower() in ('true', '1', 't')
 EMAIL_HOST_USER = os.getenv('EMAIL_HOST_USER', '')
 EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '')
 DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', 'AI Interviewer <noreply@ai-interviewer.local>')
+
+# Persistent, timestamped logging for Daphne, Celery, and interview lifecycle
+LOG_DIR = BASE_DIR / 'logs'
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+CELERY_WORKER_HIJACK_ROOT_LOGGER = False
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'timestamped': {
+            'format': '[%(asctime)s] %(levelname)s [%(name)s:%(lineno)d] %(message)s',
+            'datefmt': '%Y-%m-%d %H:%M:%S',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'formatter': 'timestamped',
+        },
+        'daphne_file': {
+            'class': 'logging.handlers.RotatingFileHandler',
+            'filename': str(LOG_DIR / 'daphne.log'),
+            'maxBytes': 10 * 1024 * 1024,
+            'backupCount': 5,
+            'encoding': 'utf-8',
+            'delay': True,
+            'formatter': 'timestamped',
+        },
+        'celery_file': {
+            'class': 'logging.handlers.RotatingFileHandler',
+            'filename': str(LOG_DIR / 'celery.log'),
+            'maxBytes': 10 * 1024 * 1024,
+            'backupCount': 5,
+            'encoding': 'utf-8',
+            'delay': True,
+            'formatter': 'timestamped',
+        },
+        'app_file': {
+            'class': 'logging.FileHandler',
+            'filename': str(LOG_DIR / 'app.log'),
+            'encoding': 'utf-8',
+            'delay': True,
+            'formatter': 'timestamped',
+        },
+    },
+    'loggers': {
+        'daphne': {
+            'handlers': ['console', 'daphne_file'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+        'celery': {
+            'handlers': ['console', 'celery_file'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+        'interviews': {
+            'handlers': ['console', 'app_file'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+    },
+}

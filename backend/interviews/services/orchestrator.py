@@ -115,7 +115,7 @@ class InterviewOrchestrationService:
                 f"Candidate consent is '{candidate.consent_status}'. Starting an interview requires granted consent.",
                 error_code="CONSENT_NOT_GRANTED"
             )
-        if not candidate.consent_recorded_at or not candidate.consent_method:
+        if not candidate.consent_recorded_at or not (candidate.consent_method or "").strip():
             raise ConsentRequiredError(
                 "Candidate consent record is missing timestamp or verification method. Verifiable audit record required.",
                 error_code="CONSENT_UNVERIFIED"

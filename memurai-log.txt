@@ -1,0 +1,12 @@
+[17832] 30 Nov 14:39:08.727 # --- Memurai is starting ---
+[17832] 30 Nov 14:39:08.735 # License file: C:\Program Files\Memurai\memurai-license-dev.txt
+[17832] 30 Nov 14:39:08.735 # Memurai licensed to Memurai DEV Team with license ID b3833d7d-90c5-4732-907b-69b509a3f278
+[17832] 30 Nov 14:39:08.735 # Memurai for Redis version=8.2.1, API=8.2.11, instance-name=, pid=17832, just started
+[17832] 30 Nov 14:39:08.735 # Production use is NOT allowed under this license.
+[17832] 30 Nov 14:39:08.741 # This Memurai license enforces automatic shutdown after 10 days. For more details see: https://www.memurai.com/faq
+[17832] 30 Nov 14:39:08.741 * Configuration loaded
+[17832] 30 Nov 14:39:08.743 * monotonic clock: Windows QueryPerformanceCounter
+[17832] 30 Nov 14:39:08.743 * License Plan: Developer, running mode=standalone, port=6379.
+[17832] 30 Nov 14:39:08.753 # Memurai QID = E7759A319E04946E;1945D0C867D9DEB3;6AD359360DC05850;E7759B319E049621
+[17832] 30 Nov 14:39:08.753 # Warning: Could not create server TCP listening socket 127.0.0.1:6379: bind: address in use
+[17832] 30 Nov 14:39:08.754 # Failed listening on port 6379 (tcp), aborting.

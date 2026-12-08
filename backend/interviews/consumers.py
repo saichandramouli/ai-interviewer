@@ -4,6 +4,7 @@ import time
 import uuid
 import logging
 import asyncio
+from collections import OrderedDict
 from typing import Dict, Any, Optional, List
 from channels.generic.websocket import AsyncWebsocketConsumer
 from django.conf import settings
@@ -126,11 +127,41 @@ class MeetStreamControlConsumer(AsyncWebsocketConsumer):
         self._cleanup_completed: bool = False
         self._active_playback_id: Optional[str] = None
         self._active_turn_number: Optional[int] = None
+        self._last_playback_id: Optional[str] = None
+        self._last_turn_number: Optional[int] = None
+        self._recent_playbacks: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._max_recent_playbacks: int = 20
         self._interrupted_playback_ids: set = set()
         self.last_ack_status: Optional[str] = None
         self.last_interrupt_ack_status: Optional[str] = None
         self.acked_sent_count: int = 0
         self.acked_failed_count: int = 0
+
+    def _register_playback_tracker(self, playback_id: Optional[str], turn_number: Optional[int]) -> None:
+        """Registers or resets a bounded per-connection playback metadata entry (never stores audio/PII)."""
+        if not playback_id:
+            return
+        entry = {
+            "playback_id": playback_id,
+            "turn_number": turn_number,
+            "started_at": time.time(),
+            "chunks_sent": 0,
+            "acked_sent": False,
+            "ack_count": 0,
+        }
+        if playback_id in self._recent_playbacks:
+            self._recent_playbacks.move_to_end(playback_id)
+        self._recent_playbacks[playback_id] = entry
+
+        while len(self._recent_playbacks) > self._max_recent_playbacks:
+            evicted = False
+            for candidate_id in list(self._recent_playbacks.keys()):
+                if candidate_id != self._active_playback_id:
+                    self._recent_playbacks.pop(candidate_id, None)
+                    evicted = True
+                    break
+            if not evicted:
+                break
 
     def _get_interrupt_event(self) -> asyncio.Event:
         if self._interrupt_event is None:
@@ -384,6 +415,67 @@ class MeetStreamControlConsumer(AsyncWebsocketConsumer):
         except (Interview.DoesNotExist, ValueError):
             return None
 
+    def _record_disconnect_event(
+        self,
+        interview_id: str,
+        close_code: Any,
+        connection_id: Optional[str],
+        bot_id: Optional[str],
+        connected_at_epoch: Optional[float],
+        last_activity_epoch: Optional[float],
+    ) -> None:
+        from datetime import datetime, timezone as dt_timezone
+        from interviews.models import Interview, InterviewEvent
+
+        now_epoch = time.time()
+        duration_s = (
+            round(max(0.0, now_epoch - connected_at_epoch), 3)
+            if connected_at_epoch is not None
+            else None
+        )
+        last_activity_age_s = (
+            round(max(0.0, now_epoch - last_activity_epoch), 3)
+            if last_activity_epoch is not None
+            else None
+        )
+        last_activity_iso = (
+            datetime.fromtimestamp(last_activity_epoch, tz=dt_timezone.utc).isoformat()
+            if last_activity_epoch is not None
+            else None
+        )
+        is_normal_close = close_code in (1000, 1001)
+        event_status = (
+            InterviewEvent.STATUS_PROCESSED
+            if is_normal_close
+            else InterviewEvent.STATUS_FAILED
+        )
+        idem_key = f"meetstream_ws_disconnected_{interview_id}_{connection_id or uuid.uuid4().hex}"
+        try:
+            interview = Interview.objects.filter(id=interview_id).first()
+            if not interview:
+                return
+            InterviewEvent.objects.get_or_create(
+                idempotency_key=idem_key,
+                defaults={
+                    "interview": interview,
+                    "event_type": "meetstream_ws_disconnected",
+                    "processing_status": event_status,
+                    "error_message": "" if is_normal_close else f"websocket_closed_{close_code}",
+                    "payload": {
+                        "close_code": close_code,
+                        "is_normal_close": is_normal_close,
+                        "bot_id": bot_id or "",
+                        "connection_id": connection_id or "",
+                        "connection_duration_seconds": duration_s,
+                        "last_activity_at": last_activity_iso,
+                        "last_activity_age_seconds": last_activity_age_s,
+                        "disconnected_at": timezone.now().isoformat(),
+                    },
+                },
+            )
+        except Exception as err:
+            logger.warning("Non-fatal error persisting WS disconnect event for %s: %s", interview_id, err)
+
     async def disconnect(self, close_code):
         # Unregister bridge, clear Redis presence, cancel heartbeat & halt playback immediately
         self._disconnected = True
@@ -416,7 +508,20 @@ class MeetStreamControlConsumer(AsyncWebsocketConsumer):
                 reason=f"websocket_disconnected_{close_code}",
             )
 
+        if self.interview_id and self._connected_at_epoch is not None:
+            await sync_to_async(self._record_disconnect_event)(
+                self.interview_id,
+                close_code,
+                self._connection_id,
+                self.bot_id,
+                self._connected_at_epoch,
+                self._last_activity_epoch,
+            )
+
         await self._cleanup_connection_resources(close_code=close_code)
+        self._recent_playbacks.clear()
+        self._last_playback_id = None
+        self._last_turn_number = None
 
         if self.interview_id:
             logger.info("MeetStream control WebSocket disconnected for interview %s (code=%s)", self.interview_id, close_code)
@@ -499,6 +604,8 @@ class MeetStreamControlConsumer(AsyncWebsocketConsumer):
             )
             if should_trigger:
                 await sync_to_async(self._trigger_greeting_task)(self.interview_id)
+            else:
+                await self._schedule_pending_audio_replay()
 
         elif msg_type in ("sendaudio", "interrupt"):
             incoming_bot_id = payload.get("bot_id")
@@ -510,30 +617,126 @@ class MeetStreamControlConsumer(AsyncWebsocketConsumer):
                 return
 
             ack_status = payload.get("status")
-            should_persist_ack = False
+            raw_incoming_pb = payload.get("playback_id")
+            incoming_playback_id = (
+                raw_incoming_pb.strip()
+                if isinstance(raw_incoming_pb, str) and raw_incoming_pb.strip()
+                else None
+            )
+            matched_entry = (
+                self._recent_playbacks.get(incoming_playback_id)
+                if incoming_playback_id
+                else None
+            )
+            is_correlated = matched_entry is not None
+
             if msg_type == "sendaudio":
                 self.last_ack_status = ack_status
                 if ack_status == "sent":
                     # Note: 'sent' indicates command acceptance by MeetStream bot, NOT confirmed Google Meet playback.
                     self.acked_sent_count += 1
-                    should_persist_ack = (self.acked_sent_count == 1)
-                    logger.debug(
-                        "MeetStream sendaudio command accepted (status=sent) by bot %s for interview %s",
-                        self.bot_id or incoming_bot_id or "unknown", self.interview_id
+                    is_duplicate = bool(matched_entry and matched_entry.get("acked_sent"))
+                    if is_correlated:
+                        matched_entry["ack_count"] = int(matched_entry.get("ack_count") or 0) + 1
+                        matched_entry["acked_sent"] = True
+                        turn_num = matched_entry.get("turn_number")
+                        chunks_tx = int(matched_entry.get("chunks_sent") or 0)
+                    else:
+                        turn_num = self._active_turn_number if self._active_turn_number is not None else self._last_turn_number
+                        ref_id = self._active_playback_id or self._last_playback_id
+                        ref_entry = self._recent_playbacks.get(ref_id) if ref_id else None
+                        chunks_tx = int(ref_entry.get("chunks_sent") or 0) if ref_entry else 0
+
+                    ack_ts = timezone.now().isoformat()
+                    logger.info(
+                        "MeetStream sendaudio status=sent ack: interview=%s bot=%s conn=%s ts=%s "
+                        "active_playback_id=%s last_playback_id=%s incoming_playback_id=%s turn=%s "
+                        "chunks_sent=%d correlated=%s duplicate=%s diag_sent_count=%d",
+                        self.interview_id,
+                        self.bot_id or incoming_bot_id or "unknown",
+                        self._connection_id or "",
+                        ack_ts,
+                        self._active_playback_id or "",
+                        self._last_playback_id or "",
+                        incoming_playback_id or "",
+                        turn_num,
+                        chunks_tx,
+                        is_correlated,
+                        is_duplicate,
+                        self.acked_sent_count,
                     )
+
+                    if self.interview_id and is_correlated:
+                        if not is_duplicate:
+                            await sync_to_async(self._record_vendor_ack_telemetry)(
+                                self.interview_id,
+                                incoming_playback_id,
+                                msg_type,
+                                ack_status,
+                                matched_entry["ack_count"],
+                                self.acked_failed_count,
+                            )
+                            await sync_to_async(self._record_audio_ack_and_mark_delivered)(
+                                self.interview_id,
+                                incoming_playback_id,
+                                matched_entry.get("turn_number"),
+                                self._connection_id or "",
+                            )
+                    elif self.interview_id:
+                        await sync_to_async(self._record_uncorrelated_ack_telemetry)(
+                            interview_id=self.interview_id,
+                            bot_id=self.bot_id or incoming_bot_id or "",
+                            connection_id=self._connection_id or "",
+                            ack_status=ack_status,
+                            active_playback_id=self._active_playback_id or "",
+                            last_playback_id=self._last_playback_id or "",
+                            incoming_playback_id=incoming_playback_id or "",
+                            turn_number=turn_num,
+                            chunks_sent=chunks_tx,
+                            ack_ts=ack_ts,
+                        )
                 elif ack_status == "failed":
                     self.acked_failed_count += 1
-                    should_persist_ack = True
                     logger.warning(
-                        "MeetStream sendaudio command reported status=failed by bot %s for interview %s",
-                        self.bot_id or incoming_bot_id or "unknown", self.interview_id
+                        "MeetStream sendaudio command reported status=failed by bot %s for interview %s (correlated=%s)",
+                        self.bot_id or incoming_bot_id or "unknown", self.interview_id, is_correlated,
                     )
+                    if self.interview_id and is_correlated:
+                        await sync_to_async(self._record_vendor_ack_telemetry)(
+                            self.interview_id,
+                            incoming_playback_id,
+                            msg_type,
+                            ack_status,
+                            int(matched_entry.get("ack_count") or 0),
+                            self.acked_failed_count,
+                        )
+                    elif self.interview_id:
+                        await sync_to_async(self._record_uncorrelated_ack_telemetry)(
+                            interview_id=self.interview_id,
+                            bot_id=self.bot_id or incoming_bot_id or "",
+                            connection_id=self._connection_id or "",
+                            ack_status=ack_status,
+                            active_playback_id=self._active_playback_id or "",
+                            last_playback_id=self._last_playback_id or "",
+                            incoming_playback_id=incoming_playback_id or "",
+                            turn_number=self._active_turn_number if self._active_turn_number is not None else self._last_turn_number,
+                            chunks_sent=0,
+                            ack_ts=timezone.now().isoformat(),
+                        )
                 elif ack_status == "cleared":
-                    should_persist_ack = True
                     logger.info(
                         "MeetStream sendaudio command status=cleared by bot %s for interview %s",
                         self.bot_id or incoming_bot_id or "unknown", self.interview_id
                     )
+                    if self.interview_id and is_correlated:
+                        await sync_to_async(self._record_vendor_ack_telemetry)(
+                            self.interview_id,
+                            incoming_playback_id,
+                            msg_type,
+                            ack_status,
+                            int(matched_entry.get("ack_count") or 0),
+                            self.acked_failed_count,
+                        )
                 else:
                     logger.info(
                         "MeetStream sendaudio status=%r received for bot %s on interview %s",
@@ -542,26 +745,25 @@ class MeetStreamControlConsumer(AsyncWebsocketConsumer):
             else:
                 self.last_interrupt_ack_status = ack_status
                 if ack_status in ("cleared", "sent", "failed"):
-                    should_persist_ack = True
                     logger.info(
                         "Bot interrupt acknowledgement status=%s for bot %s on interview %s",
                         ack_status, self.bot_id or incoming_bot_id or "unknown", self.interview_id
                     )
+                    target_int_pb = incoming_playback_id if is_correlated else self._active_playback_id
+                    if self.interview_id and target_int_pb:
+                        await sync_to_async(self._record_vendor_ack_telemetry)(
+                            self.interview_id,
+                            target_int_pb,
+                            msg_type,
+                            ack_status,
+                            self.acked_sent_count,
+                            self.acked_failed_count,
+                        )
                 else:
                     logger.info(
                         "Bot interrupt status=%r received for bot %s on interview %s",
                         ack_status, self.bot_id or incoming_bot_id or "unknown", self.interview_id
                     )
-
-            if should_persist_ack and self.interview_id and self._active_playback_id:
-                await sync_to_async(self._record_vendor_ack_telemetry)(
-                    self.interview_id,
-                    self._active_playback_id,
-                    msg_type,
-                    ack_status,
-                    self.acked_sent_count,
-                    self.acked_failed_count,
-                )
 
         elif msg_type == "ping":
             await self.send(text_data=json.dumps({"type": "pong", "timestamp": timezone.now().isoformat()}))
@@ -666,6 +868,130 @@ class MeetStreamControlConsumer(AsyncWebsocketConsumer):
         except Exception as err:
             logger.error("Failed to enqueue initial AI greeting task for interview %s: %s", interview_id, err)
 
+    async def _schedule_pending_audio_replay(self):
+        if getattr(self, "_replay_task", None) and not self._replay_task.done():
+            return
+        self._replay_task = asyncio.create_task(self._run_pending_audio_replay())
+
+    async def _run_pending_audio_replay(self):
+        if not self.interview_id or not self._connection_id or self._disconnected:
+            return
+        prepared = None
+        try:
+            prepared = await sync_to_async(self._prepare_pending_audio_replay)(
+                self.interview_id,
+                self.bot_id or "",
+                self._connection_id,
+            )
+            if not isinstance(prepared, dict) or prepared.get("status") != "prepared":
+                return
+
+            if self._disconnected:
+                await sync_to_async(self._finalize_pending_audio_replay)(
+                    self.interview_id,
+                    self._connection_id,
+                    prepared,
+                    {"delivered": 0, "total": len(prepared.get("chunks") or []), "interrupted": False, "failed": True},
+                )
+                return
+
+            # Deliver directly on Daphne's owning asyncio event loop (never via async_to_sync)
+            stream_result = await self.stream_audio_chunks(
+                chunks=prepared["chunks"],
+                chunk_durations=prepared.get("chunk_durations"),
+                playback_id=prepared.get("playback_id"),
+                turn_number=prepared.get("turn_number"),
+            )
+            await sync_to_async(self._finalize_pending_audio_replay)(
+                self.interview_id,
+                self._connection_id,
+                prepared,
+                stream_result,
+            )
+        except asyncio.CancelledError:
+            if prepared and prepared.get("status") == "prepared":
+                await sync_to_async(self._finalize_pending_audio_replay)(
+                    self.interview_id,
+                    self._connection_id,
+                    prepared,
+                    {"delivered": 0, "total": len(prepared.get("chunks") or []), "interrupted": True, "failed": True},
+                )
+            raise
+        except Exception as err:
+            logger.warning("Non-fatal error replaying pending audio for interview %s: %s", self.interview_id, err)
+            if prepared and prepared.get("status") == "prepared":
+                try:
+                    await sync_to_async(self._finalize_pending_audio_replay)(
+                        self.interview_id,
+                        self._connection_id,
+                        prepared,
+                        {"delivered": 0, "total": len(prepared.get("chunks") or []), "interrupted": False, "failed": True},
+                    )
+                except Exception:
+                    pass
+
+    def _prepare_pending_audio_replay(self, interview_id: str, bot_id: str, connection_id: str):
+        from interviews.services.meetstream_service import TranscriptProcessingService
+        return TranscriptProcessingService.prepare_pending_audio_for_reconnect(
+            interview_id=interview_id,
+            bot_id=bot_id,
+            connection_id=connection_id,
+        )
+
+    def _finalize_pending_audio_replay(
+        self,
+        interview_id: str,
+        connection_id: str,
+        prepared: Dict[str, Any],
+        stream_result: Dict[str, Any],
+    ):
+        from interviews.services.meetstream_service import TranscriptProcessingService
+        return TranscriptProcessingService.finalize_pending_audio_replay(
+            interview_id=interview_id,
+            connection_id=connection_id,
+            prepared=prepared,
+            stream_result=stream_result,
+        )
+
+    def _record_audio_ack_and_mark_delivered(
+        self,
+        interview_id: str,
+        playback_id: str,
+        turn_number: Optional[int],
+        connection_id: str,
+    ) -> None:
+        from interviews.models import Interview, InterviewEvent
+        from interviews.services.ws_presence import PENDING_STATE_DELIVERED, mark_pending_audio_delivered
+
+        mark_pending_audio_delivered(
+            interview_id=interview_id,
+            playback_id=playback_id,
+            connection_id=connection_id,
+            acknowledged=True,
+        )
+        try:
+            interview = Interview.objects.filter(id=interview_id).first()
+            if not interview:
+                return
+            InterviewEvent.objects.get_or_create(
+                idempotency_key=f"audio_delivery_acknowledged_{interview_id}_{playback_id}",
+                defaults={
+                    "interview": interview,
+                    "event_type": "audio_delivery_acknowledged",
+                    "processing_status": InterviewEvent.STATUS_PROCESSED,
+                    "payload": {
+                        "interview_id": str(interview_id),
+                        "playback_id": playback_id,
+                        "turn_number": turn_number,
+                        "connection_id": connection_id,
+                        "delivery_state": PENDING_STATE_DELIVERED,
+                        "acknowledged_at": timezone.now().isoformat(),
+                    },
+                },
+            )
+        except Exception as err:
+            logger.debug("Non-fatal error recording audio_delivery_acknowledged for %s: %s", interview_id, err)
+
     def _is_playback_interrupted_in_db(self, interview_id: Optional[str], playback_id: Optional[str]) -> bool:
         if not interview_id or not playback_id:
             return False
@@ -729,6 +1055,52 @@ class MeetStreamControlConsumer(AsyncWebsocketConsumer):
                     evt.save(update_fields=["payload"])
         except Exception as err:
             logger.debug("Non-fatal error persisting vendor ACK telemetry for %s: %s", interview_id, err)
+
+    def _record_uncorrelated_ack_telemetry(
+        self,
+        interview_id: str,
+        bot_id: str,
+        connection_id: str,
+        ack_status: Any,
+        active_playback_id: str,
+        last_playback_id: str,
+        incoming_playback_id: str,
+        turn_number: Optional[int],
+        chunks_sent: int,
+        ack_ts: str,
+    ) -> None:
+        """
+        Records uncorrelated transport ACK telemetry without attributing it to any
+        playback_id, setting acknowledged_at, or claiming confirmed playback.
+        """
+        try:
+            from interviews.models import Interview, InterviewEvent
+            interview = Interview.objects.filter(id=interview_id).first()
+            if not interview:
+                return
+            InterviewEvent.objects.create(
+                interview=interview,
+                idempotency_key=f"audio_transport_ack_uncorrelated_{interview_id}_{uuid.uuid4().hex[:10]}",
+                event_type="audio_transport_ack_uncorrelated",
+                processing_status=InterviewEvent.STATUS_PROCESSED,
+                payload={
+                    "interview_id": str(interview_id),
+                    "bot_id": bot_id,
+                    "connection_id": connection_id,
+                    "ack_status": ack_status,
+                    "active_playback_id": active_playback_id,
+                    "last_playback_id": last_playback_id,
+                    "incoming_playback_id": incoming_playback_id,
+                    "turn_number": turn_number,
+                    "chunks_sent": chunks_sent,
+                    "correlated": False,
+                    "duplicate": False,
+                    "playback_confirmed": False,
+                    "timestamp": ack_ts,
+                },
+            )
+        except Exception as err:
+            logger.debug("Non-fatal error recording uncorrelated ACK telemetry for %s: %s", interview_id, err)
 
     def _finalize_playback_lifecycle(
         self,
@@ -856,6 +1228,9 @@ class MeetStreamControlConsumer(AsyncWebsocketConsumer):
         # so an interrupt/cancel arriving during preflight DB checks is never lost or overwritten.
         self._active_playback_id = playback_id
         self._active_turn_number = turn_number
+        self._last_playback_id = playback_id
+        self._last_turn_number = turn_number
+        self._register_playback_tracker(playback_id, turn_number)
         self.reset_interruption()
         self.playback_state = "PLAYING"
 
@@ -926,6 +1301,8 @@ class MeetStreamControlConsumer(AsyncWebsocketConsumer):
                 success = await self.send_audio_chunk(chunk)
                 if success:
                     delivered += 1
+                    if playback_id and playback_id in self._recent_playbacks:
+                        self._recent_playbacks[playback_id]["chunks_sent"] = delivered
                 else:
                     if self._interrupted:
                         interrupted = True

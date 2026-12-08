@@ -35,6 +35,7 @@ def _create_day11_interview(suffix="1", status=Interview.STATUS_IN_PROGRESS, bot
         email=f"cand_d11_{suffix}@example.com",
         consent_status=Candidate.CONSENT_GRANTED,
         consent_recorded_at=timezone.now(),
+        consent_method="Candidate Web Portal Consent Form (MeetStream)",
         created_by=recruiter,
     )
     job = Job.objects.create(

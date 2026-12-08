@@ -66,6 +66,21 @@ describe('AdminDashboardPage', () => {
           ],
         });
       }
+      if (url.includes('/admin/candidates/')) {
+        return Promise.resolve({
+          data: { count: 12, results: [] },
+        });
+      }
+      if (url.includes('/admin/jobs/')) {
+        return Promise.resolve({
+          data: { count: 5, results: [] },
+        });
+      }
+      if (url.includes('/admin/interviews/')) {
+        return Promise.resolve({
+          data: { count: 8, results: [] },
+        });
+      }
       return Promise.reject(new Error('Unknown url'));
     });
   });
@@ -80,7 +95,7 @@ describe('AdminDashboardPage', () => {
     await waitFor(() => {
       expect(screen.getByText('Admin Dashboard')).toBeInTheDocument();
       expect(screen.getByText(/Create Recruiter Account \(Send Invitation\)/i)).toBeInTheDocument();
-      expect(screen.getByText('Total Registered Recruiters')).toBeInTheDocument();
+      expect(screen.getByText('Registered Recruiters')).toBeInTheDocument();
       expect(screen.getByText('recruiter1@example.com')).toBeInTheDocument();
       expect(screen.getByText('pending.invite@example.com')).toBeInTheDocument();
     });

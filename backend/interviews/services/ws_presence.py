@@ -459,3 +459,398 @@ def verify_active_ws_presence(
         }
     finally:
         _close_redis_client(client)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Pending AI Audio Storage & Atomic Delivery State Machine
+# ---------------------------------------------------------------------------
+
+PENDING_STATE_PENDING = "PENDING"
+PENDING_STATE_DELIVERING = "DELIVERING"
+PENDING_STATE_DELIVERED = "DELIVERED"
+PENDING_STATE_EXPIRED = "EXPIRED"
+PENDING_STATE_SUPERSEDED = "SUPERSEDED"
+
+_PENDING_AUDIO_PREFIX = "meetstream:pending_audio:"
+_PENDING_AUDIO_IDX_PREFIX = "meetstream:pending_audio_idx:"
+
+
+def get_pending_audio_ttl_seconds() -> int:
+    raw = getattr(settings, "MEETSTREAM_PENDING_AUDIO_TTL_SECONDS", 180)
+    try:
+        ttl = int(round(float(raw)))
+    except (TypeError, ValueError):
+        ttl = 180
+    return max(10, ttl)
+
+
+def get_pending_audio_max_bytes() -> int:
+    raw = getattr(settings, "MEETSTREAM_PENDING_AUDIO_MAX_BYTES", 2 * 1024 * 1024)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        val = 2 * 1024 * 1024
+    return max(1024, val)
+
+
+def get_pending_audio_max_retries() -> int:
+    raw = getattr(settings, "MEETSTREAM_PENDING_AUDIO_MAX_RETRIES", 3)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        val = 3
+    return max(1, val)
+
+
+def get_pending_audio_key(interview_id: str, playback_id: str) -> str:
+    return f"{_PENDING_AUDIO_PREFIX}{interview_id}:{playback_id}"
+
+
+def get_pending_audio_index_key(interview_id: str) -> str:
+    return f"{_PENDING_AUDIO_IDX_PREFIX}{interview_id}"
+
+
+_CLAIM_PENDING_AUDIO_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return nil
+end
+local ok, rec = pcall(cjson.decode, raw)
+if not ok or type(rec) ~= 'table' then
+    return nil
+end
+local now_epoch = tonumber(ARGV[1])
+if rec['delivery_state'] ~= 'PENDING' then
+    return nil
+end
+if rec['expires_at_epoch'] and now_epoch >= tonumber(rec['expires_at_epoch']) then
+    rec['delivery_state'] = 'EXPIRED'
+    rec['failure_reason'] = 'expired_before_claim'
+    redis.call('SET', KEYS[1], cjson.encode(rec), 'EX', 60)
+    return nil
+end
+local retries = tonumber(rec['retry_count'] or 0)
+local max_retries = tonumber(rec['max_retries'] or 3)
+if retries >= max_retries then
+    rec['delivery_state'] = 'EXPIRED'
+    rec['failure_reason'] = 'max_retries_exceeded'
+    redis.call('SET', KEYS[1], cjson.encode(rec), 'EX', 60)
+    return nil
+end
+rec['delivery_state'] = 'DELIVERING'
+rec['retry_count'] = retries + 1
+rec['last_delivery_attempt_at'] = ARGV[2]
+rec['connection_id'] = ARGV[3]
+local ttl = redis.call('TTL', KEYS[1])
+if ttl < 30 then ttl = 60 end
+local encoded = cjson.encode(rec)
+redis.call('SET', KEYS[1], encoded, 'EX', ttl)
+return encoded
+"""
+
+_RELEASE_PENDING_AUDIO_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return 0
+end
+local ok, rec = pcall(cjson.decode, raw)
+if not ok or type(rec) ~= 'table' then
+    return 0
+end
+if rec['delivery_state'] ~= 'DELIVERING' then
+    return 0
+end
+if ARGV[1] ~= '' and rec['connection_id'] ~= ARGV[1] then
+    return 0
+end
+local now_epoch = tonumber(ARGV[2])
+local retries = tonumber(rec['retry_count'] or 0)
+local max_retries = tonumber(rec['max_retries'] or 3)
+if (rec['expires_at_epoch'] and now_epoch >= tonumber(rec['expires_at_epoch'])) or retries >= max_retries then
+    rec['delivery_state'] = 'EXPIRED'
+    rec['failure_reason'] = ARGV[3] ~= '' and ARGV[3] or 'max_retries_or_expired'
+    redis.call('SET', KEYS[1], cjson.encode(rec), 'EX', 60)
+    return 2
+end
+rec['delivery_state'] = 'PENDING'
+rec['failure_reason'] = ARGV[3]
+local ttl = redis.call('TTL', KEYS[1])
+if ttl < 15 then ttl = 30 end
+redis.call('SET', KEYS[1], cjson.encode(rec), 'EX', ttl)
+return 1
+"""
+
+_MARK_PENDING_DELIVERED_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return 0
+end
+local ok, rec = pcall(cjson.decode, raw)
+if not ok or type(rec) ~= 'table' then
+    return 0
+end
+if rec['delivery_state'] == 'DELIVERED' then
+    if ARGV[1] ~= '' and (not rec['acknowledged_at'] or rec['acknowledged_at'] == cjson.null or rec['acknowledged_at'] == '') then
+        rec['acknowledged_at'] = ARGV[1]
+        redis.call('SET', KEYS[1], cjson.encode(rec), 'EX', 120)
+        return 2
+    end
+    return 1
+end
+rec['delivery_state'] = 'DELIVERED'
+if ARGV[1] ~= '' then
+    rec['acknowledged_at'] = ARGV[1]
+end
+if ARGV[2] ~= '' then
+    rec['connection_id'] = ARGV[2]
+end
+rec['failure_reason'] = ''
+redis.call('SET', KEYS[1], cjson.encode(rec), 'EX', 120)
+return 1
+"""
+
+
+def store_pending_audio(
+    interview_id: str,
+    playback_id: str,
+    audio_bytes: bytes,
+    turn_number: Optional[int] = None,
+    question_id: Optional[int] = None,
+    ai_text: str = "",
+    candidate_entry_id: Optional[int] = None,
+    coalesced_entry_ids: Optional[list] = None,
+    failure_reason: str = "websocket_unavailable",
+) -> Dict[str, Any]:
+    """
+    Stores generated AI audio safely in Redis under a unique per-playback key without
+    overwriting other pending playbacks or exceeding configured size/TTL limits.
+    """
+    import base64
+    from datetime import datetime, timezone as dt_timezone
+
+    if not interview_id or not playback_id or not audio_bytes:
+        return {"stored": False, "reason": "invalid_arguments"}
+
+    max_bytes = get_pending_audio_max_bytes()
+    if len(audio_bytes) > max_bytes:
+        logger.warning(
+            "Pending audio exceeds max size (%d > %d bytes) for interview %s playback %s; skipping store.",
+            len(audio_bytes), max_bytes, interview_id, playback_id,
+        )
+        return {"stored": False, "reason": "audio_size_limit_exceeded"}
+
+    ttl = get_pending_audio_ttl_seconds()
+    now_epoch = time.time()
+    expires_epoch = now_epoch + ttl
+    created_iso = datetime.fromtimestamp(now_epoch, tz=dt_timezone.utc).isoformat()
+    expires_iso = datetime.fromtimestamp(expires_epoch, tz=dt_timezone.utc).isoformat()
+
+    record = {
+        "playback_id": str(playback_id),
+        "interview_id": str(interview_id),
+        "turn_number": turn_number,
+        "question_id": question_id,
+        "ai_text": (ai_text or "")[:2000],
+        "audio_b64": base64.b64encode(audio_bytes).decode("ascii"),
+        "audio_size_bytes": len(audio_bytes),
+        "created_at": created_iso,
+        "created_at_epoch": now_epoch,
+        "expires_at": expires_iso,
+        "expires_at_epoch": expires_epoch,
+        "delivery_state": PENDING_STATE_PENDING,
+        "retry_count": 0,
+        "max_retries": get_pending_audio_max_retries(),
+        "last_delivery_attempt_at": None,
+        "acknowledged_at": None,
+        "connection_id": "",
+        "failure_reason": failure_reason,
+        "candidate_entry_id": candidate_entry_id,
+        "coalesced_entry_ids": list(coalesced_entry_ids or []),
+    }
+
+    key = get_pending_audio_key(interview_id, playback_id)
+    idx_key = get_pending_audio_index_key(interview_id)
+    client = None
+    try:
+        client = _open_redis_client()
+        created = client.set(key, json.dumps(record, separators=(",", ":")), ex=ttl, nx=True)
+        if not created:
+            return {"stored": False, "reason": "already_exists", "playback_id": playback_id}
+        client.sadd(idx_key, str(playback_id))
+        client.expire(idx_key, ttl + 60)
+        return {"stored": True, "reason": "ok", "playback_id": playback_id, "expires_at": expires_iso}
+    except Exception as err:
+        logger.warning("Failed to store pending audio in Redis for interview %s playback %s: %s", interview_id, playback_id, err)
+        return {"stored": False, "reason": "redis_error"}
+    finally:
+        _close_redis_client(client)
+
+
+def list_pending_audio_records(interview_id: str) -> list:
+    """Returns pending audio records for interview_id ordered by (turn_number, created_at_epoch)."""
+    if not interview_id:
+        return []
+    idx_key = get_pending_audio_index_key(interview_id)
+    client = None
+    records = []
+    try:
+        client = _open_redis_client()
+        playback_ids = client.smembers(idx_key) or set()
+        stale_ids = []
+        for raw_pid in playback_ids:
+            pid = raw_pid.decode("utf-8") if isinstance(raw_pid, bytes) else str(raw_pid)
+            raw_rec = client.get(get_pending_audio_key(interview_id, pid))
+            if not raw_rec:
+                stale_ids.append(pid)
+                continue
+            try:
+                rec = json.loads(raw_rec.decode("utf-8") if isinstance(raw_rec, bytes) else raw_rec)
+                if isinstance(rec, dict):
+                    records.append(rec)
+            except Exception:
+                stale_ids.append(pid)
+        if stale_ids:
+            try:
+                client.srem(idx_key, *stale_ids)
+            except Exception:
+                pass
+        records.sort(key=lambda r: (int(r.get("turn_number") or 0), float(r.get("created_at_epoch") or 0.0)))
+        return records
+    except Exception as err:
+        logger.warning("Failed to list pending audio records for interview %s: %s", interview_id, err)
+        return []
+    finally:
+        _close_redis_client(client)
+
+
+def get_pending_audio_record(interview_id: str, playback_id: str) -> Optional[Dict[str, Any]]:
+    if not interview_id or not playback_id:
+        return None
+    client = None
+    try:
+        client = _open_redis_client()
+        raw_rec = client.get(get_pending_audio_key(interview_id, playback_id))
+        if not raw_rec:
+            return None
+        return json.loads(raw_rec.decode("utf-8") if isinstance(raw_rec, bytes) else raw_rec)
+    except Exception as err:
+        logger.warning("Failed to get pending audio record %s/%s: %s", interview_id, playback_id, err)
+        return None
+    finally:
+        _close_redis_client(client)
+
+
+def claim_pending_audio_for_delivery(interview_id: str, playback_id: str, connection_id: str) -> Optional[Dict[str, Any]]:
+    """Atomically transitions PENDING -> DELIVERING for a single connection_id."""
+    if not interview_id or not playback_id or not connection_id:
+        return None
+    from datetime import datetime, timezone as dt_timezone
+
+    now_epoch = time.time()
+    now_iso = datetime.fromtimestamp(now_epoch, tz=dt_timezone.utc).isoformat()
+    key = get_pending_audio_key(interview_id, playback_id)
+    client = None
+    try:
+        client = _open_redis_client()
+        res = client.eval(_CLAIM_PENDING_AUDIO_LUA, 1, key, str(now_epoch), now_iso, str(connection_id))
+        if not res:
+            return None
+        raw_text = res.decode("utf-8") if isinstance(res, bytes) else str(res)
+        return json.loads(raw_text)
+    except Exception as err:
+        logger.warning("Failed to claim pending audio %s/%s: %s", interview_id, playback_id, err)
+        return None
+    finally:
+        _close_redis_client(client)
+
+
+def release_pending_audio_on_failure(
+    interview_id: str,
+    playback_id: str,
+    connection_id: str = "",
+    failure_reason: str = "delivery_failed",
+) -> int:
+    """Atomically transitions DELIVERING -> PENDING (or EXPIRED if max_retries/TTL hit)."""
+    if not interview_id or not playback_id:
+        return 0
+    key = get_pending_audio_key(interview_id, playback_id)
+    client = None
+    try:
+        client = _open_redis_client()
+        res = client.eval(_RELEASE_PENDING_AUDIO_LUA, 1, key, str(connection_id or ""), str(time.time()), str(failure_reason or ""))
+        return int(res or 0)
+    except Exception as err:
+        logger.warning("Failed to release pending audio %s/%s: %s", interview_id, playback_id, err)
+        return 0
+    finally:
+        _close_redis_client(client)
+
+
+def mark_pending_audio_delivered(
+    interview_id: str,
+    playback_id: str,
+    connection_id: str = "",
+    acknowledged: bool = False,
+) -> int:
+    """Atomically marks a pending audio record DELIVERED (idempotent for duplicate ACKs)."""
+    if not interview_id or not playback_id:
+        return 0
+    from datetime import datetime, timezone as dt_timezone
+
+    ack_iso = datetime.now(tz=dt_timezone.utc).isoformat() if acknowledged else ""
+    key = get_pending_audio_key(interview_id, playback_id)
+    idx_key = get_pending_audio_index_key(interview_id)
+    client = None
+    try:
+        client = _open_redis_client()
+        res = client.eval(_MARK_PENDING_DELIVERED_LUA, 1, key, ack_iso, str(connection_id or ""))
+        client.srem(idx_key, str(playback_id))
+        return int(res or 0)
+    except Exception as err:
+        logger.warning("Failed to mark pending audio delivered %s/%s: %s", interview_id, playback_id, err)
+        return 0
+    finally:
+        _close_redis_client(client)
+
+
+_MARK_PENDING_TERMINAL_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return 0
+end
+local ok, rec = pcall(cjson.decode, raw)
+if not ok or type(rec) ~= 'table' then
+    return 0
+end
+if rec['delivery_state'] == 'DELIVERED' then
+    return 0
+end
+rec['delivery_state'] = ARGV[1]
+rec['failure_reason'] = ARGV[2]
+redis.call('SET', KEYS[1], cjson.encode(rec), 'EX', 60)
+return 1
+"""
+
+
+def mark_pending_audio_terminal(
+    interview_id: str,
+    playback_id: str,
+    new_state: str,
+    reason: str = "",
+) -> bool:
+    """Atomically marks a pending audio record as EXPIRED or SUPERSEDED and removes it from active index."""
+    if not interview_id or not playback_id or new_state not in (PENDING_STATE_EXPIRED, PENDING_STATE_SUPERSEDED):
+        return False
+    key = get_pending_audio_key(interview_id, playback_id)
+    idx_key = get_pending_audio_index_key(interview_id)
+    client = None
+    try:
+        client = _open_redis_client()
+        res = client.eval(_MARK_PENDING_TERMINAL_LUA, 1, key, str(new_state), str(reason or ""))
+        client.srem(idx_key, str(playback_id))
+        return int(res or 0) == 1
+    except Exception as err:
+        logger.warning("Failed to mark pending audio terminal %s/%s: %s", interview_id, playback_id, err)
+        return False
+    finally:
+        _close_redis_client(client)

@@ -91,6 +91,23 @@ def authenticate_candidate_token(request) -> Tuple[Optional[CandidateInterviewAc
     return token_obj, None
 
 
+def is_meetstream_interview(interview: Interview) -> bool:
+    """
+    Determines reliably from backend Interview state whether the session is a
+    Google Meet / MeetStream interview rather than a browser-portal interview.
+    """
+    if (getattr(interview, "meeting_url", None) or "").strip():
+        return True
+    if (getattr(interview, "meetstream_bot_id", None) or "").strip():
+        return True
+    plan_data = getattr(interview, "plan_data", None)
+    if isinstance(plan_data, dict):
+        mode = str(plan_data.get("mode", "")).strip().lower()
+        if mode in ("ai_voice", "meetstream", "google_meet"):
+            return True
+    return False
+
+
 class CandidateBaseView(APIView):
     """
     Base view for candidate-facing endpoints.
@@ -134,9 +151,18 @@ class CandidateSessionView(CandidateBaseView):
             text__startswith="Question "
         ).count()
 
+        meetstream_mode = is_meetstream_interview(interview)
+        retention_text = (
+            "Spoken responses are processed and transcribed for AI interview dialogue and job-related evaluation."
+            if meetstream_mode
+            else "Temporary only during active turn transcription. Audio is immediately discarded and never stored permanently."
+        )
+
         return Response({
             "interview_id": str(interview.id),
             "status": interview.status,
+            "interview_mode": "meetstream" if meetstream_mode else "browser_portal",
+            "consent_only": meetstream_mode,
             "candidate": {
                 "name": candidate.full_name,
                 "consent_status": candidate.consent_status,
@@ -157,7 +183,7 @@ class CandidateSessionView(CandidateBaseView):
                 "ai_interviewer": True,
                 "speech_recognition": True,
                 "speech_synthesis": True,
-                "audio_retention": "Temporary only during active turn transcription. Audio is immediately discarded and never stored permanently.",
+                "audio_retention": retention_text,
                 "duration_limit_minutes": int(interview.duration_limit_seconds / 60),
             }
         }, status=status.HTTP_200_OK)
@@ -175,7 +201,6 @@ class CandidateConsentView(CandidateBaseView):
             return error_resp
 
         consent_granted = request.data.get("consent_granted", False)
-        consent_method = request.data.get("consent_method", "Candidate Web Portal Checkbox")
 
         if not consent_granted:
             return Response(
@@ -183,7 +208,28 @@ class CandidateConsentView(CandidateBaseView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        candidate = token_obj.interview.candidate
+        interview = token_obj.interview
+        if "consent_method" in request.data and request.data.get("consent_method") is not None:
+            raw_method = request.data.get("consent_method")
+            if not isinstance(raw_method, str):
+                return Response(
+                    {"detail": "Consent method must be a non-empty string.", "error_code": "INVALID_CONSENT_METHOD"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            consent_method = raw_method.strip()
+            if not consent_method:
+                return Response(
+                    {"detail": "Consent method cannot be empty or whitespace.", "error_code": "INVALID_CONSENT_METHOD"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        else:
+            consent_method = (
+                "Candidate Web Portal Consent Form (MeetStream)"
+                if is_meetstream_interview(interview)
+                else "Candidate Web Portal Checkbox"
+            )
+
+        candidate = interview.candidate
         candidate.consent_status = Candidate.CONSENT_GRANTED
         candidate.consent_recorded_at = timezone.now()
         candidate.consent_method = consent_method
@@ -210,6 +256,15 @@ class CandidateStartInterviewView(CandidateBaseView):
             return error_resp
 
         interview = token_obj.interview
+        if is_meetstream_interview(interview):
+            return Response(
+                {
+                    "detail": "Browser-portal interview start is disabled for Google Meet / MeetStream interviews.",
+                    "error_code": "MEETSTREAM_PORTAL_DISABLED",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         orchestrator = InterviewOrchestrationService(interview)
 
         try:
@@ -250,6 +305,14 @@ class CandidateSubmitTurnView(CandidateBaseView):
             return error_resp
 
         interview = token_obj.interview
+        if is_meetstream_interview(interview):
+            return Response(
+                {
+                    "detail": "Browser-portal turn submission is disabled for Google Meet / MeetStream interviews.",
+                    "error_code": "MEETSTREAM_PORTAL_DISABLED",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         # Pre-condition: candidate consent must be granted
         if interview.candidate.consent_status != Candidate.CONSENT_GRANTED:

@@ -28,6 +28,8 @@ export default function AppLayout() {
   const navItems = isAdmin
     ? [
         { label: 'Dashboard', path: '/admin/dashboard', icon: LayoutDashboard },
+        { label: 'Candidates', path: '/admin/candidates', icon: Users },
+        { label: 'Job Postings', path: '/admin/jobs', icon: Briefcase },
         { label: 'User Management', path: '/admin/users', icon: ShieldCheck },
       ]
     : [

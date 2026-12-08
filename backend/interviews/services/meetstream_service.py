@@ -22,7 +22,18 @@ from interviews.consumers import (
     AUDIO_PACING_FACTOR,
 )
 from interviews.services.ws_presence import (
+    PENDING_STATE_DELIVERED,
+    PENDING_STATE_EXPIRED,
+    PENDING_STATE_PENDING,
+    PENDING_STATE_SUPERSEDED,
+    claim_pending_audio_for_delivery,
     clear_ws_presence_and_group,
+    get_pending_audio_record,
+    list_pending_audio_records,
+    mark_pending_audio_delivered,
+    mark_pending_audio_terminal,
+    release_pending_audio_on_failure,
+    store_pending_audio,
     verify_active_ws_presence,
 )
 from interviews.services.turn_lock import InterviewTurnLock, TurnLockUnavailableError
@@ -1568,6 +1579,30 @@ class TranscriptProcessingService:
                         if not audio_generated
                         else "websocket_delivery_failed"
                     )
+                    if audio_generated and tts_result and getattr(tts_result, "audio_bytes", None):
+                        store_res = store_pending_audio(
+                            interview_id=interview_id,
+                            playback_id=playback_id,
+                            audio_bytes=tts_result.audio_bytes,
+                            turn_number=current_turn,
+                            question_id=current_question.id if current_question else None,
+                            ai_text=ai_message,
+                            candidate_entry_id=entry.id,
+                            coalesced_entry_ids=coalesced_entry_ids,
+                            failure_reason=failure_reason,
+                        )
+                        if store_res.get("stored"):
+                            cls._record_audio_observability_event(
+                                interview=int_obj,
+                                event_type="audio_pending_stored",
+                                playback_id=playback_id,
+                                turn_number=current_turn,
+                                delivery_state=PENDING_STATE_PENDING,
+                                retry_count=0,
+                                failure_reason=failure_reason,
+                                status=InterviewEvent.STATUS_PENDING,
+                                extra_payload={"expires_at": store_res.get("expires_at")},
+                            )
                     cls._record_live_turn_event(
                         interview=int_obj,
                         entry=entry,
@@ -1648,6 +1683,7 @@ class TranscriptProcessingService:
                         processing_status=InterviewEvent.STATUS_PROCESSED,
                         payload=turn_payload,
                     )
+                    cls._supersede_older_pending_audio(int_obj, current_turn=current_turn, exclude_playback_id=playback_id)
 
                     if effective_next_action == "complete" or effective_response_type == "closing":
                         int_obj.transition_to(Interview.STATUS_COMPLETED)
@@ -2047,3 +2083,391 @@ class TranscriptProcessingService:
             logger.warning("Failed to broadcast interruption event to Channels group: %s", e)
 
         return {"status": "interrupted", "playback_id": active_playback_id}
+
+    @classmethod
+    def _record_audio_observability_event(
+        cls,
+        interview: Interview,
+        event_type: str,
+        playback_id: Optional[str],
+        turn_number: Optional[int] = None,
+        connection_id: str = "",
+        delivery_state: str = "",
+        retry_count: int = 0,
+        failure_reason: str = "",
+        status: str = InterviewEvent.STATUS_PROCESSED,
+        extra_payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        pb = playback_id or "none"
+        logger.info(
+            "Audio event=%s interview=%s playback_id=%s turn=%s conn=%s state=%s retry=%s reason=%s",
+            event_type, interview.id, pb, turn_number, connection_id or "-", delivery_state or "-", retry_count, failure_reason or "-",
+        )
+        payload: Dict[str, Any] = {
+            "interview_id": str(interview.id),
+            "playback_id": pb,
+            "turn_number": turn_number,
+            "connection_id": connection_id or "",
+            "delivery_state": delivery_state or "",
+            "retry_count": retry_count,
+            "failure_reason": failure_reason or "",
+            "timestamp": timezone.now().isoformat(),
+        }
+        if extra_payload:
+            payload.update(extra_payload)
+        idem_key = f"{event_type}_{interview.id}_{pb}_{uuid.uuid4().hex[:8]}"
+        try:
+            InterviewEvent.objects.create(
+                interview=interview,
+                idempotency_key=idem_key,
+                event_type=event_type,
+                processing_status=status,
+                error_message=failure_reason or "",
+                payload=payload,
+            )
+        except Exception as err:
+            logger.debug("Non-fatal error recording audio event %s for %s: %s", event_type, interview.id, err)
+
+    @classmethod
+    def _supersede_older_pending_audio(
+        cls,
+        interview: Interview,
+        current_turn: Optional[int] = None,
+        exclude_playback_id: Optional[str] = None,
+    ) -> None:
+        records = list_pending_audio_records(str(interview.id))
+        for rec in records:
+            pid = rec.get("playback_id")
+            if not pid or pid == exclude_playback_id:
+                continue
+            if rec.get("delivery_state") in (PENDING_STATE_PENDING, "DELIVERING"):
+                mark_pending_audio_terminal(
+                    str(interview.id),
+                    pid,
+                    PENDING_STATE_SUPERSEDED,
+                    reason="superseded_by_newer_ai_turn",
+                )
+                cls._record_audio_observability_event(
+                    interview=interview,
+                    event_type="audio_pending_superseded",
+                    playback_id=pid,
+                    turn_number=rec.get("turn_number"),
+                    delivery_state=PENDING_STATE_SUPERSEDED,
+                    retry_count=int(rec.get("retry_count") or 0),
+                    failure_reason="superseded_by_newer_ai_turn",
+                    status=InterviewEvent.STATUS_IGNORED,
+                )
+
+    @classmethod
+    def prepare_pending_audio_for_reconnect(
+        cls,
+        interview_id: str,
+        bot_id: str = "",
+        connection_id: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Preparation stage (sync_to_async safe): acquires turn lock, validates interview
+        and turn state, atomically claims PENDING -> DELIVERING, and prepares 48kHz PCM chunks
+        without invoking any async WebSocket consumer methods from a worker thread.
+        """
+        if not interview_id or not connection_id:
+            return {"status": "ignored", "reason": "missing_identity"}
+
+        records = list_pending_audio_records(interview_id)
+        if not records:
+            return {"status": "noop", "reason": "no_pending_audio"}
+
+        turn_lock = InterviewTurnLock(interview_id)
+        if not turn_lock.acquire():
+            return {"status": "deferred", "reason": "turn_lock_busy"}
+
+        try:
+            records = list_pending_audio_records(interview_id)
+            if not records:
+                return {"status": "noop", "reason": "no_pending_audio"}
+
+            with transaction.atomic():
+                int_obj = Interview.objects.select_for_update().get(id=interview_id)
+
+                if cls.is_interview_terminal(int_obj) or int_obj.status != Interview.STATUS_IN_PROGRESS:
+                    for rec in records:
+                        pid = rec.get("playback_id")
+                        if pid and rec.get("delivery_state") == PENDING_STATE_PENDING:
+                            mark_pending_audio_terminal(interview_id, pid, PENDING_STATE_EXPIRED, "interview_not_active")
+                            cls._record_audio_observability_event(
+                                interview=int_obj,
+                                event_type="audio_pending_expired",
+                                playback_id=pid,
+                                turn_number=rec.get("turn_number"),
+                                connection_id=connection_id,
+                                delivery_state=PENDING_STATE_EXPIRED,
+                                retry_count=int(rec.get("retry_count") or 0),
+                                failure_reason="interview_not_active",
+                                status=InterviewEvent.STATUS_IGNORED,
+                            )
+                    return {"status": "ignored", "reason": "interview_not_active"}
+
+                for older in records[:-1]:
+                    older_pid = older.get("playback_id")
+                    if older_pid and older.get("delivery_state") == PENDING_STATE_PENDING:
+                        mark_pending_audio_terminal(interview_id, older_pid, PENDING_STATE_SUPERSEDED, "superseded_by_newer_pending_turn")
+                        cls._record_audio_observability_event(
+                            interview=int_obj,
+                            event_type="audio_pending_superseded",
+                            playback_id=older_pid,
+                            turn_number=older.get("turn_number"),
+                            connection_id=connection_id,
+                            delivery_state=PENDING_STATE_SUPERSEDED,
+                            retry_count=int(older.get("retry_count") or 0),
+                            failure_reason="superseded_by_newer_pending_turn",
+                            status=InterviewEvent.STATUS_IGNORED,
+                        )
+
+                latest = records[-1]
+                playback_id = latest.get("playback_id")
+                pending_turn = latest.get("turn_number")
+                question_id = latest.get("question_id")
+                cand_entry_id = latest.get("candidate_entry_id")
+                now_epoch = time.time()
+
+                stale_reason = None
+                terminal_target = PENDING_STATE_SUPERSEDED
+                if latest.get("delivery_state") == PENDING_STATE_DELIVERED or latest.get("acknowledged_at"):
+                    return {"status": "ignored", "reason": "already_delivered", "playback_id": playback_id}
+                if latest.get("expires_at_epoch") and now_epoch >= float(latest["expires_at_epoch"]):
+                    stale_reason = "pending_audio_expired"
+                    terminal_target = PENDING_STATE_EXPIRED
+                elif pending_turn is not None and int_obj.last_turn_processed > int(pending_turn):
+                    stale_reason = "candidate_advanced_to_newer_turn"
+                elif pending_turn is not None and TranscriptEntry.objects.filter(
+                    interview=int_obj,
+                    speaker=TranscriptEntry.SPEAKER_AI,
+                    turn_order__gte=int(pending_turn),
+                ).exists():
+                    stale_reason = "newer_ai_response_already_recorded"
+                elif cand_entry_id and TranscriptEntry.objects.filter(
+                    interview=int_obj,
+                    speaker=TranscriptEntry.SPEAKER_CANDIDATE,
+                    id__gt=int(cand_entry_id),
+                ).exists():
+                    stale_reason = "candidate_spoke_newer_turn"
+                elif question_id and not int_obj.questions.filter(id=question_id).exists():
+                    stale_reason = "question_no_longer_exists"
+
+                if stale_reason:
+                    mark_pending_audio_terminal(interview_id, playback_id, terminal_target, stale_reason)
+                    evt_name = "audio_pending_expired" if terminal_target == PENDING_STATE_EXPIRED else "audio_pending_superseded"
+                    cls._record_audio_observability_event(
+                        interview=int_obj,
+                        event_type=evt_name,
+                        playback_id=playback_id,
+                        turn_number=pending_turn,
+                        connection_id=connection_id,
+                        delivery_state=terminal_target,
+                        retry_count=int(latest.get("retry_count") or 0),
+                        failure_reason=stale_reason,
+                        status=InterviewEvent.STATUS_IGNORED,
+                    )
+                    return {"status": "ignored", "reason": stale_reason, "playback_id": playback_id}
+
+            claimed = claim_pending_audio_for_delivery(interview_id, playback_id, connection_id)
+            if not claimed:
+                return {"status": "ignored", "reason": "claim_rejected_or_concurrent", "playback_id": playback_id}
+
+            retry_count = int(claimed.get("retry_count") or 1)
+            bridge = MeetStreamBridgeManager.get_bridge(interview_id)
+            if bridge and getattr(bridge, "_connection_id", "") and getattr(bridge, "_connection_id", "") != connection_id:
+                release_pending_audio_on_failure(interview_id, playback_id, connection_id, "connection_superseded")
+                return {"status": "ignored", "reason": "connection_superseded", "playback_id": playback_id}
+
+            try:
+                audio_bytes = base64.b64decode(claimed["audio_b64"])
+                pcm_data = wav_to_pcm16le_48k(audio_bytes)
+                chunks = chunk_pcm16_audio(pcm_data, chunk_duration_ms=250) if pcm_data else []
+            except Exception:
+                mark_pending_audio_terminal(interview_id, playback_id, PENDING_STATE_EXPIRED, "corrupt_audio_payload")
+                return {"status": "failed", "reason": "corrupt_audio_payload", "playback_id": playback_id}
+
+            if not chunks:
+                mark_pending_audio_terminal(interview_id, playback_id, PENDING_STATE_EXPIRED, "empty_audio_chunks")
+                return {"status": "failed", "reason": "empty_audio_chunks", "playback_id": playback_id}
+
+            chunk_durations = [len(c) / float(PCM_BYTES_PER_SECOND) for c in chunks]
+            base64_chunks = [base64.b64encode(c).decode("ascii") for c in chunks]
+
+            int_obj = Interview.objects.get(id=interview_id)
+            cls._record_audio_observability_event(
+                interview=int_obj,
+                event_type="audio_delivery_attempted",
+                playback_id=playback_id,
+                turn_number=pending_turn,
+                connection_id=connection_id,
+                delivery_state="DELIVERING",
+                retry_count=retry_count,
+                status=InterviewEvent.STATUS_PENDING,
+            )
+            cls._record_audio_observability_event(
+                interview=int_obj,
+                event_type="audio_delivery_started",
+                playback_id=playback_id,
+                turn_number=pending_turn,
+                connection_id=connection_id,
+                delivery_state="DELIVERING",
+                retry_count=retry_count,
+                status=InterviewEvent.STATUS_PENDING,
+            )
+
+            return {
+                "status": "prepared",
+                "playback_id": playback_id,
+                "turn_number": pending_turn,
+                "retry_count": retry_count,
+                "chunks": base64_chunks,
+                "chunk_durations": chunk_durations,
+                "audio_bytes": audio_bytes,
+                "ai_text": claimed.get("ai_text") or "",
+                "coalesced_entry_ids": claimed.get("coalesced_entry_ids") or [],
+            }
+        finally:
+            turn_lock.release()
+
+    @classmethod
+    def finalize_pending_audio_replay(
+        cls,
+        interview_id: str,
+        connection_id: str,
+        prepared: Dict[str, Any],
+        stream_result: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Finalization stage (sync_to_async safe): updates pending state and persists AI
+        TranscriptEntry ONLY when actual WebSocket chunk transmission succeeded.
+        """
+        playback_id = prepared.get("playback_id")
+        pending_turn = prepared.get("turn_number")
+        retry_count = int(prepared.get("retry_count") or 1)
+        delivered_chunks = int(stream_result.get("delivered") or 0)
+        total_chunks = int(stream_result.get("total") or len(prepared.get("chunks") or []))
+        failed_flag = bool(stream_result.get("failed"))
+        interrupted_flag = bool(stream_result.get("interrupted"))
+
+        succeeded = delivered_chunks > 0 and not failed_flag and not interrupted_flag
+        if not succeeded:
+            fail_reason = "reconnect_delivery_interrupted" if interrupted_flag else "reconnect_delivery_failed"
+            release_pending_audio_on_failure(interview_id, playback_id, connection_id, fail_reason)
+            int_obj = Interview.objects.get(id=interview_id)
+            cls._record_audio_observability_event(
+                interview=int_obj,
+                event_type="audio_delivery_failed",
+                playback_id=playback_id,
+                turn_number=pending_turn,
+                connection_id=connection_id,
+                delivery_state=PENDING_STATE_PENDING,
+                retry_count=retry_count,
+                failure_reason=fail_reason,
+                status=InterviewEvent.STATUS_FAILED,
+                extra_payload={"chunks_transmitted": delivered_chunks, "total_chunks": total_chunks},
+            )
+            return {
+                "status": "failed",
+                "reason": fail_reason,
+                "playback_id": playback_id,
+                "chunks_transmitted": delivered_chunks,
+            }
+
+        mark_pending_audio_delivered(interview_id, playback_id, connection_id=connection_id, acknowledged=False)
+
+        with transaction.atomic():
+            locked_iv = Interview.objects.select_for_update().get(id=interview_id)
+            ai_text = prepared.get("ai_text") or ""
+            coalesced_ids = prepared.get("coalesced_entry_ids") or []
+            ai_entry = None
+            if pending_turn is not None:
+                ai_entry = TranscriptEntry.objects.filter(
+                    interview=locked_iv,
+                    speaker=TranscriptEntry.SPEAKER_AI,
+                    turn_order=int(pending_turn),
+                ).first()
+            if ai_entry is None and ai_text:
+                last_tr = TranscriptEntry.objects.filter(interview=locked_iv).order_by("-sequence_number").first()
+                seq = (last_tr.sequence_number + 1) if last_tr else 1
+                bot_name = (locked_iv.plan_data or {}).get("bot_name") or "AI Technical Interviewer"
+                ai_entry = TranscriptEntry.objects.create(
+                    interview=locked_iv,
+                    sequence_number=seq,
+                    speaker=TranscriptEntry.SPEAKER_AI,
+                    speaker_name=bot_name,
+                    speaker_id="ai_bot",
+                    text=ai_text,
+                    timestamp=timezone.now(),
+                    turn_order=pending_turn,
+                    is_processed=True,
+                )
+            if coalesced_ids:
+                TranscriptEntry.objects.filter(id__in=coalesced_ids).update(is_processed=True)
+            if pending_turn is not None and int(pending_turn) > (locked_iv.last_turn_processed or 0):
+                locked_iv.last_turn_processed = int(pending_turn)
+                locked_iv.save(update_fields=["last_turn_processed", "updated_at"])
+
+            cls._record_audio_observability_event(
+                interview=locked_iv,
+                event_type="audio_replayed_after_reconnect",
+                playback_id=playback_id,
+                turn_number=pending_turn,
+                connection_id=connection_id,
+                delivery_state=PENDING_STATE_DELIVERED,
+                retry_count=retry_count,
+                status=InterviewEvent.STATUS_PROCESSED,
+                extra_payload={
+                    "ai_transcript_id": ai_entry.id if ai_entry else None,
+                    "chunks_transmitted": delivered_chunks,
+                    "total_chunks": total_chunks,
+                    "acknowledged": False,
+                },
+            )
+
+        return {
+            "status": "replayed",
+            "playback_id": playback_id,
+            "turn_number": pending_turn,
+            "chunks_transmitted": delivered_chunks,
+        }
+
+    @classmethod
+    def replay_pending_audio_for_reconnect(
+        cls,
+        interview_id: str,
+        bot_id: str = "",
+        connection_id: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Synchronous replay entry point for unit tests and non-Daphne callers.
+        Never calls async_to_sync on a live MeetStreamControlConsumer.
+        """
+        prepared = cls.prepare_pending_audio_for_reconnect(
+            interview_id=interview_id,
+            bot_id=bot_id,
+            connection_id=connection_id,
+        )
+        if prepared.get("status") != "prepared":
+            return prepared
+
+        delivered = cls.stream_tts_audio_to_meet(
+            interview_id,
+            prepared["audio_bytes"],
+            playback_id=prepared["playback_id"],
+            turn_number=prepared["turn_number"],
+        )
+        total_chunks = len(prepared.get("chunks") or [])
+        stream_result = {
+            "delivered": total_chunks if delivered else 0,
+            "total": total_chunks,
+            "interrupted": False,
+            "failed": not delivered,
+        }
+        return cls.finalize_pending_audio_replay(
+            interview_id=interview_id,
+            connection_id=connection_id,
+            prepared=prepared,
+            stream_result=stream_result,
+        )

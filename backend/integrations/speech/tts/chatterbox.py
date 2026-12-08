@@ -1,10 +1,13 @@
 import os
 import re
 import io
+import time
 import wave
 import struct
 import logging
 from typing import Optional, Dict, Any, List
+
+import grpc
 
 from integrations.speech.tts.base import BaseTTSProvider
 from integrations.speech.base import (
@@ -224,9 +227,21 @@ class NVIDIAChatterboxTTSProvider(BaseTTSProvider):
 
         audio_chunks = []
         total_duration = 0.0
+        deadline = time.monotonic() + self.timeout
 
         for segment in text_segments:
-            seg_audio, seg_duration = self._synthesize_segment(segment, target_voice, target_lang)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderTimeoutError(
+                    "NVIDIA Chatterbox synthesis deadline exceeded before starting next segment.",
+                    error_code="TTS_TIMEOUT",
+                )
+            seg_audio, seg_duration = self._synthesize_segment(
+                segment,
+                target_voice,
+                target_lang,
+                timeout_seconds=remaining,
+            )
             if not seg_audio:
                 raise TTSError("Received empty audio response from NVIDIA Chatterbox.", error_code="TTS_EMPTY_AUDIO")
             audio_chunks.append(seg_audio)
@@ -248,30 +263,92 @@ class NVIDIAChatterboxTTSProvider(BaseTTSProvider):
             }
         )
 
-    def _synthesize_segment(self, segment_text: str, voice_name: str, language_code: str):
+    def _synthesize_segment(
+        self,
+        segment_text: str,
+        voice_name: str,
+        language_code: str,
+        timeout_seconds: Optional[float] = None,
+    ):
         """
-        Executes a single gRPC synthesis call for one text segment with error handling.
+        Executes a single asynchronous gRPC synthesis call (future=True) for one
+        text segment, enforcing the remaining overall deadline and cancelling timed-out futures.
         """
+        effective_timeout = self.timeout if timeout_seconds is None else float(timeout_seconds)
+        if effective_timeout <= 0:
+            raise ProviderTimeoutError(
+                "NVIDIA Chatterbox synthesis deadline exceeded.",
+                error_code="TTS_TIMEOUT",
+            )
+
         rcl, client = self._get_grpc_client()
 
+        rpc_future = None
         try:
-            # Configure request parameters
-            resp = client.synthesize(
+            rpc_future = client.synthesize(
                 text=segment_text,
                 voice_name=voice_name,
                 language_code=language_code,
                 sample_rate_hz=48000,
                 encoding=rcl.AudioEncoding.LINEAR_PCM,
-                future=False,
+                future=True,
             )
-
-            audio_data = getattr(resp, "audio", b"")
-            # Calculate duration: 48000 samples/sec * 2 bytes/sample = 96000 bytes/sec
-            duration = max(0.5, len(audio_data) / 96000.0) if audio_data else 0.0
-            return audio_data, duration
-
+            if isinstance(getattr(rpc_future, "audio", None), (bytes, bytearray)):
+                resp = rpc_future
+            else:
+                resp = rpc_future.result(timeout=effective_timeout)
+        except (grpc.FutureTimeoutError, TimeoutError) as exc:
+            cancelled = False
+            if rpc_future is not None and hasattr(rpc_future, "cancel"):
+                try:
+                    cancelled = bool(rpc_future.cancel())
+                except Exception as cancel_err:
+                    logger.warning("Failed to cancel timed-out Chatterbox gRPC future: %s", cancel_err)
+            logger.warning(
+                "NVIDIA Chatterbox gRPC synthesis timed out after %.2fs (cancelled=%s).",
+                effective_timeout,
+                cancelled,
+            )
+            raise ProviderTimeoutError(
+                "NVIDIA Chatterbox synthesis request timed out.",
+                error_code="TTS_TIMEOUT",
+            ) from exc
         except Exception as exc:
             self._handle_grpc_error(exc)
+
+        audio_data = getattr(resp, "audio", b"")
+        if not audio_data:
+            raise TTSError("Received empty audio response from NVIDIA Chatterbox.", error_code="TTS_EMPTY_AUDIO")
+        if not isinstance(audio_data, (bytes, bytearray)):
+            raise AudioValidationError(
+                "Invalid audio payload type returned by NVIDIA Chatterbox.",
+                error_code="TTS_MALFORMED_AUDIO",
+            )
+        audio_bytes = bytes(audio_data)
+        if audio_bytes[:4] == b"RIFF":
+            try:
+                with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+                    if wf.getnframes() <= 0 or wf.getsampwidth() != 2 or wf.getnchannels() != 1:
+                        raise AudioValidationError(
+                            "Invalid WAV audio parameters from NVIDIA Chatterbox.",
+                            error_code="TTS_MALFORMED_AUDIO",
+                        )
+            except AudioValidationError:
+                raise
+            except (wave.Error, EOFError) as wav_err:
+                raise AudioValidationError(
+                    f"Malformed WAV audio from NVIDIA Chatterbox: {wav_err}",
+                    error_code="TTS_MALFORMED_AUDIO",
+                ) from wav_err
+        elif len(audio_bytes) % 2 != 0:
+            raise AudioValidationError(
+                "Unaligned 16-bit PCM audio from NVIDIA Chatterbox.",
+                error_code="TTS_MALFORMED_AUDIO",
+            )
+
+        # Calculate duration: 48000 samples/sec * 2 bytes/sample = 96000 bytes/sec
+        duration = max(0.5, len(audio_bytes) / 96000.0)
+        return audio_bytes, duration
 
     def _handle_grpc_error(self, exc: Exception):
         """
