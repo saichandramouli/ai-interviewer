@@ -31,6 +31,17 @@ def generate_pcm16_bytes(num_bytes: int) -> bytes:
     return struct.pack(f"<{samples}h", *[(i % 2000) for i in range(samples)])
 
 
+def generate_wav_bytes(num_bytes: int, sample_rate: int = 48000) -> bytes:
+    import io, wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(generate_pcm16_bytes(num_bytes))
+    return buf.getvalue()
+
+
 @pytest.fixture
 def interview_fixture(db):
     user = User.objects.create_user(
@@ -149,7 +160,7 @@ class TestAudioPacing:
         Ensures stream_tts_audio_to_meet broadcasts once via group_send with precomputed chunk_durations
         and does not pace inside Celery before queueing.
         """
-        pcm_48k = generate_pcm16_bytes(48000)  # 2x 24,000-byte (250ms) chunks
+        pcm_48k = generate_wav_bytes(48000)  # 2x 24,000-byte (250ms) chunks in valid WAV
         mock_channel_layer = MagicMock()
         mock_channel_layer.groups = {f"meetstream_bridge_{interview_fixture.id}": ["chan1"]}
         mock_channel_layer.group_send = AsyncMock()
@@ -252,7 +263,7 @@ class TestPlaybackLifecycle:
         interview_fixture.save(update_fields=["status"])
 
         mock_tts = MagicMock()
-        mock_tts.synthesize.return_value = MagicMock(audio_bytes=generate_pcm16_bytes(24000))
+        mock_tts.synthesize.return_value = MagicMock(audio_bytes=generate_wav_bytes(24000))
 
         mock_channel_layer = MagicMock()
         mock_channel_layer.groups = {f"meetstream_bridge_{interview_fixture.id}": ["chan1"]}

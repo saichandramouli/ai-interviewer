@@ -1,5 +1,105 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
+import { useMicVAD, utils as vadUtils } from '@ricky0123/vad-react';
+
+const MIN_VAD_SAMPLES = 1600; // 100ms at 16 kHz
+const MIN_VAD_RMS = 0.002;
+
+function computeRms(samples) {
+  if (!samples || samples.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    sumSq += samples[i] * samples[i];
+  }
+  return Math.sqrt(sumSq / samples.length);
+}
+
+function BrowserVadController({
+  paused,
+  onSpeechStart,
+  onSpeechReady,
+  onVadStateChange,
+  onVadError,
+  pauseRef,
+}) {
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+
+  const vad = useMicVAD({
+    startOnLoad: false,
+    model: 'v5',
+    baseAssetPath: '/vad/',
+    onnxWASMBasePath: '/vad/',
+    onSpeechStart: () => {
+      if (!pausedRef.current && onSpeechStart) {
+        onSpeechStart();
+      }
+    },
+    onSpeechEnd: (audio) => {
+      if (pausedRef.current) return;
+      if (!audio || audio.length < MIN_VAD_SAMPLES || computeRms(audio) < MIN_VAD_RMS) {
+        return;
+      }
+      const wavBuffer = vadUtils.encodeWAV(audio, 1, 16000, 1, 16);
+      const wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
+      onSpeechReady(wavBlob);
+    },
+  });
+
+  useEffect(() => {
+    pauseRef.current = async () => {
+      try {
+        await vad.pause();
+      } catch (_) {
+        // Ignore pause errors during teardown
+      }
+    };
+    return () => {
+      pauseRef.current = null;
+      try {
+        Promise.resolve(vad.pause()).catch(() => {});
+      } catch (_) {}
+    };
+  }, [vad.pause, pauseRef]);
+
+  useEffect(() => {
+    onVadStateChange({
+      listening: Boolean(vad.listening),
+      loading: Boolean(vad.loading),
+      userSpeaking: Boolean(vad.userSpeaking),
+    });
+  }, [vad.listening, vad.loading, vad.userSpeaking, onVadStateChange]);
+
+  useEffect(() => {
+    if (vad.errored) {
+      onVadError(typeof vad.errored === 'string' ? vad.errored : 'Voice activity detector failed to initialize.');
+    }
+  }, [vad.errored, onVadError]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function syncVad() {
+      if (vad.loading || vad.errored) return;
+      try {
+        if (paused) {
+          if (vad.listening) await vad.pause();
+        } else if (!vad.listening && !cancelled) {
+          await vad.start();
+        }
+      } catch (err) {
+        if (!cancelled) {
+          onVadError(err?.message || 'Microphone could not be started for automatic voice detection.');
+        }
+      }
+    }
+    syncVad();
+    return () => {
+      cancelled = true;
+    };
+  }, [paused, vad.loading, vad.errored, vad.listening, vad.start, vad.pause, onVadError]);
+
+  return null;
+}
 
 export default function CandidateInterviewPage() {
   const [searchParams] = useSearchParams();
@@ -16,7 +116,7 @@ export default function CandidateInterviewPage() {
   const [consentChecked, setConsentChecked] = useState(false);
   const [submittingConsent, setSubmittingConsent] = useState(false);
 
-  // Audio recording state
+  // Audio recording & VAD state
   const [micPermission, setMicPermission] = useState('prompt'); // 'prompt', 'granted', 'denied'
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -25,12 +125,17 @@ export default function CandidateInterviewPage() {
   const [latestCandidateTranscript, setLatestCandidateTranscript] = useState('');
   const [currentMessage, setCurrentMessage] = useState('');
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
+  const [vadEnabled, setVadEnabled] = useState(true);
+  const [vadState, setVadState] = useState({ listening: false, loading: false, userSpeaking: false });
 
-  // Media references
+  // Media & lifecycle references
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
   const timerIntervalRef = useRef(null);
   const currentAudioElementRef = useRef(null);
+  const submittingTurnRef = useRef(false);
+  const isPlayingAudioRef = useRef(false);
+  const vadPauseRef = useRef(null);
 
   // 1. Fetch Candidate Session Info
   useEffect(() => {
@@ -219,7 +324,11 @@ export default function CandidateInterviewPage() {
   // 5. Synthesize & Play AI Speech
   const playInterviewerSpeech = async (messageText) => {
     if (!messageText) return;
+    isPlayingAudioRef.current = true;
     setIsPlayingAudio(true);
+    if (vadPauseRef.current) {
+      await vadPauseRef.current();
+    }
     const activeToken = getActiveToken();
 
     try {
@@ -233,30 +342,41 @@ export default function CandidateInterviewPage() {
       });
 
       if (!resp.ok) {
-        console.warn('Speech synthesis unavailable, falling back to visual text.');
+        setError('Audio playback unavailable for this prompt. You can read the question above.');
+        isPlayingAudioRef.current = false;
         setIsPlayingAudio(false);
         return;
       }
 
-      const audioBlob = await resp.blob();
-      const audioUrl = URL.createObjectURL(audioBlob);
+      const fetchedBlob = await resp.blob();
+      if (!fetchedBlob || fetchedBlob.size === 0) {
+        setError('Received empty audio response from speech service.');
+        isPlayingAudioRef.current = false;
+        setIsPlayingAudio(false);
+        return;
+      }
+      const audioUrl = URL.createObjectURL(fetchedBlob);
       const audio = new Audio(audioUrl);
       currentAudioElementRef.current = audio;
 
       audio.onended = () => {
+        isPlayingAudioRef.current = false;
         setIsPlayingAudio(false);
         URL.revokeObjectURL(audioUrl);
       };
 
       audio.onerror = () => {
+        isPlayingAudioRef.current = false;
         setIsPlayingAudio(false);
+        setError('Unable to play synthesized audio in this browser.');
         URL.revokeObjectURL(audioUrl);
       };
 
       await audio.play();
     } catch (err) {
-      console.warn('Audio playback error:', err);
+      isPlayingAudioRef.current = false;
       setIsPlayingAudio(false);
+      setError('Audio playback could not start automatically. Please check browser audio permissions.');
     }
   };
 
@@ -316,18 +436,25 @@ export default function CandidateInterviewPage() {
     }
   };
 
-  // 7. Submit Spoken Turn to Backend
-  const submitTurn = async () => {
-    if (!audioBlob) {
+  // 7. Submit Spoken Turn to Backend (shared by VAD auto-submit and manual fallback)
+  const submitAudioBlob = useCallback(async (blobToSubmit, filename = 'candidate-turn.wav') => {
+    if (!blobToSubmit || blobToSubmit.size === 0) {
       setError('No recorded audio available to submit.');
       return;
     }
+    if (submittingTurnRef.current || isPlayingAudioRef.current) {
+      return;
+    }
 
+    submittingTurnRef.current = true;
     setIsProcessing(true);
     setError(null);
+    if (vadPauseRef.current) {
+      await vadPauseRef.current();
+    }
 
     const formData = new FormData();
-    formData.append('audio', audioBlob, 'candidate-turn.webm');
+    formData.append('audio', blobToSubmit, filename);
 
     const activeToken = getActiveToken();
     try {
@@ -342,7 +469,6 @@ export default function CandidateInterviewPage() {
       const data = await resp.json();
       if (!resp.ok) {
         setError(data.detail || 'Failed to process candidate response.');
-        setIsProcessing(false);
         return;
       }
 
@@ -353,15 +479,29 @@ export default function CandidateInterviewPage() {
       if (data.is_completed) {
         setStep('completed');
       } else if (data.interviewer_message) {
-        // Synthesize next question or follow-up
         await playInterviewerSpeech(data.interviewer_message);
       }
     } catch (err) {
       setError('Network error submitting response. You can safely retry.');
     } finally {
+      submittingTurnRef.current = false;
       setIsProcessing(false);
     }
+  }, [token]);
+
+  const submitTurn = async () => {
+    await submitAudioBlob(audioBlob, 'candidate-turn.webm');
   };
+
+  const handleVadSpeechReady = useCallback((wavBlob) => {
+    submitAudioBlob(wavBlob, 'candidate-turn.wav');
+  }, [submitAudioBlob]);
+
+  const handleVadError = useCallback((msg) => {
+    setVadEnabled(false);
+    setVadState({ listening: false, loading: false, userSpeaking: false });
+    setError(`${msg} Manual recording controls remain available below.`);
+  }, []);
 
   // Render Loading
   if (loading) {
@@ -485,12 +625,31 @@ export default function CandidateInterviewPage() {
 
         {step === 'interview' && (
           <div style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: '0.75rem', padding: '2rem', maxWidth: '720px', width: '100%', display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+            {vadEnabled && session?.candidate?.consent_status === 'granted' && !session?.consent_only && session?.interview_mode !== 'meetstream' && (
+              <BrowserVadController
+                paused={isPlayingAudio || isProcessing || isRecording || Boolean(audioBlob)}
+                onSpeechReady={handleVadSpeechReady}
+                onVadStateChange={setVadState}
+                onVadError={handleVadError}
+                pauseRef={vadPauseRef}
+              />
+            )}
             {/* Status bar */}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #334155', paddingBottom: '0.75rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <span style={{ width: '10px', height: '10px', borderRadius: '50%', background: isRecording ? '#ef4444' : '#10b981' }} />
+                <span style={{ width: '10px', height: '10px', borderRadius: '50%', background: (isRecording || vadState.userSpeaking) ? '#ef4444' : '#10b981' }} />
                 <span style={{ fontSize: '0.875rem', color: '#94a3b8' }}>
-                  {isRecording ? 'Listening (Microphone Active)' : isPlayingAudio ? 'Interviewer Speaking' : 'Awaiting Your Response'}
+                  {isPlayingAudio
+                    ? 'Interviewer Speaking (Mic Paused)'
+                    : isProcessing
+                      ? 'Processing Your Response...'
+                      : isRecording
+                        ? 'Listening (Manual Recording Active)'
+                        : vadState.userSpeaking
+                          ? 'Speech Detected...'
+                          : vadState.listening
+                            ? 'Listening Automatically (Silero VAD)'
+                            : 'Awaiting Your Response'}
                 </span>
               </div>
               <span style={{ fontSize: '0.875rem', color: '#94a3b8' }}>Interview In Progress</span>

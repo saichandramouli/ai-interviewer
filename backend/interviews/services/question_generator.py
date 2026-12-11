@@ -154,6 +154,12 @@ def generate_interview_plan(
         f"Design the structured 30-minute interview plan."
     )
 
+    raw_plan_max_tokens = getattr(settings, "NEMOTRON_PLAN_MAX_TOKENS", 4096)
+    try:
+        plan_max_tokens = int(raw_plan_max_tokens)
+    except (TypeError, ValueError):
+        plan_max_tokens = 4096
+
     req_session = session or requests.Session()
     endpoint = f"{base}/chat/completions"
     headers = {
@@ -168,7 +174,8 @@ def generate_interview_plan(
             {"role": "user", "content": user_content},
         ],
         "temperature": 0.2,
-        "max_tokens": 3000,
+        "max_tokens": plan_max_tokens,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
 
     try:

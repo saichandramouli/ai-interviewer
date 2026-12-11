@@ -190,6 +190,11 @@ MEDIA_ROOT = BASE_DIR / 'media'
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 
+# Speech-to-Text (STT) Provider Configuration
+STT_PROVIDER = os.getenv('STT_PROVIDER', 'mock')
+DEEPGRAM_BASE_URL = os.getenv('DEEPGRAM_BASE_URL', 'https://api.deepgram.com/v1/listen')
+DEEPGRAM_MODEL = os.getenv('DEEPGRAM_MODEL', 'nova-3')
+
 # Text-to-Speech (TTS) Provider Configuration
 TTS_PROVIDER = os.getenv('TTS_PROVIDER', 'mock')
 NVIDIA_TTS_SERVER = os.getenv('NVIDIA_TTS_SERVER', 'grpc.nvcf.nvidia.com:443')
@@ -227,6 +232,7 @@ WS_ALLOWED_ORIGINS = [
 NEMOTRON_TIMEOUT_SECONDS = float(os.getenv('NEMOTRON_TIMEOUT_SECONDS', '20.0'))
 NEMOTRON_HISTORY_TURNS = int(os.getenv('NEMOTRON_HISTORY_TURNS', '4'))
 NEMOTRON_MAX_TOKENS = int(os.getenv('NEMOTRON_MAX_TOKENS', '512'))
+NEMOTRON_PLAN_MAX_TOKENS = int(os.getenv('NEMOTRON_PLAN_MAX_TOKENS', '4096'))
 
 # Channel Layer Configuration
 REDIS_URL = os.getenv('REDIS_URL', 'redis://localhost:6379/0')

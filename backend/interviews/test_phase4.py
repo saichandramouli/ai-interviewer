@@ -244,6 +244,56 @@ class Phase4ResumeAndQuestionGeneratorTests(TestCase):
         self.assertIn("Welcome to the interview", plan.introduction)
         self.assertEqual(plan.questions[0].competency, "System Design")
 
+        mock_post.assert_called_once()
+        self.assertEqual(
+            mock_post.call_args.args[0],
+            "https://integrate.api.nvidia.com/v1/chat/completions",
+        )
+        sent_payload = mock_post.call_args.kwargs["json"]
+        self.assertEqual(sent_payload["model"], "nvidia/nemotron-3.5-lightning-30b-a3b")
+        self.assertEqual(sent_payload["temperature"], 0.2)
+        self.assertEqual(sent_payload["max_tokens"], 4096)
+        self.assertEqual(sent_payload["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("response_format", sent_payload)
+        self.assertEqual(mock_post.call_args.kwargs["timeout"], 45.0)
+
+    @patch("requests.Session.post")
+    def test_question_generator_respects_nemotron_plan_max_tokens_override(self, mock_post):
+        from django.test import override_settings
+
+        mock_plan_dict = {
+            "introduction": "Welcome.",
+            "closing_statement": "Thank you.",
+            "total_estimated_minutes": 25,
+            "questions": [
+                {
+                    "sequence_number": i,
+                    "question_text": f"Question {i}.",
+                    "category": "technical",
+                    "competency": "Python",
+                    "expected_evidence": "Clear answer.",
+                    "suggested_follow_up": "Elaborate?",
+                    "estimated_minutes": 3,
+                    "max_score": 10.0,
+                }
+                for i in range(1, 8)
+            ],
+        }
+        mock_resp = MagicMock()
+        mock_resp.ok = True
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": json.dumps(mock_plan_dict)}}]
+        }
+        mock_post.return_value = mock_resp
+
+        with override_settings(NEMOTRON_PLAN_MAX_TOKENS=6144):
+            generate_interview_plan("Resume", "Dev", "Desc", api_key="test-nv-key")
+
+        sent_payload = mock_post.call_args.kwargs["json"]
+        self.assertEqual(sent_payload["max_tokens"], 6144)
+        self.assertEqual(sent_payload["chat_template_kwargs"], {"enable_thinking": False})
+
     @patch("requests.Session.post")
     def test_question_generator_handles_markdown_fence(self, mock_post):
         mock_plan_dict = {
@@ -563,3 +613,34 @@ class Phase4ResumeAndQuestionGeneratorTests(TestCase):
         self.interview1.refresh_from_db()
         self.assertEqual(self.interview1.plan_data["introduction"], "Welcome.")
         self.assertEqual(self.interview1.questions.count(), 7)
+
+    @patch("interviews.tasks.generate_interview_plan")
+    def test_generate_plan_task_does_not_retry_on_token_exhaustion(self, mock_gen_plan):
+        from operations.models import AsyncOperation
+        from interviews.tasks import generate_plan_task
+        from interviews.services.question_generator import AIServiceError
+
+        self.candidate1.extracted_resume_text = "Python engineer."
+        self.candidate1.save()
+
+        mock_gen_plan.side_effect = AIServiceError(
+            "Nemotron generation terminated due to token limit (finish_reason='length', completion_tokens=4096, reasoning_tokens=4096).",
+            is_retryable=False,
+        )
+
+        op = AsyncOperation.objects.create(
+            created_by=self.recruiter1,
+            operation_type=AsyncOperation.TYPE_PLAN_GENERATION,
+            status=AsyncOperation.STATUS_PENDING,
+            interview=self.interview1,
+            candidate=self.candidate1,
+        )
+
+        with patch.object(generate_plan_task, "retry") as mock_retry:
+            generate_plan_task(str(op.id), str(self.interview1.id))
+            mock_retry.assert_not_called()
+
+        op.refresh_from_db()
+        self.assertEqual(op.status, AsyncOperation.STATUS_FAILED)
+        self.assertEqual(op.error_code, "AI_SERVICE_UNAVAILABLE")
+        self.assertIn("finish_reason='length'", op.status_message)

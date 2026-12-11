@@ -9,6 +9,7 @@ from rest_framework_simplejwt.views import (
 from config.views import (
     HealthCheckView,
     serve_frontend_asset,
+    serve_frontend_vad_asset,
     serve_frontend_root_file,
     serve_frontend_spa,
 )
@@ -93,6 +94,7 @@ if settings.DEBUG:
 # Explicit React SPA & asset routes (mounted after all API, webhook, admin, and media routes)
 urlpatterns += [
     re_path(r'^assets/(?P<path>.+)$', serve_frontend_asset, name='frontend-assets'),
+    re_path(r'^vad/(?P<path>.+)$', serve_frontend_vad_asset, name='frontend-vad-assets'),
     path('vite.svg', serve_frontend_root_file, {'filename': 'vite.svg'}, name='frontend-vite-svg'),
     re_path(r'^interview/session/?$', serve_frontend_spa, name='frontend-candidate-session'),
 ]

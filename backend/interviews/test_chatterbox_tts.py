@@ -413,3 +413,75 @@ def test_process_candidate_turn_chatterbox_timeout_cleanup_and_next_turn_recover
 
     assert ai_res2 is not None
     assert TranscriptEntry.objects.filter(interview=interview, speaker=TranscriptEntry.SPEAKER_AI).count() == 1
+
+
+class TestChatterboxWavContainerPackaging:
+
+    @patch("integrations.speech.tts.chatterbox.NVIDIAChatterboxTTSProvider._get_grpc_client")
+    def test_single_segment_raw_pcm_is_wrapped_as_valid_wav(self, mock_client_getter):
+        raw_pcm = struct.pack("<4800h", *([500] * 4800))
+        mock_future = MagicMock()
+        mock_future.result.return_value = MagicMock(audio=raw_pcm)
+        mock_client = MagicMock()
+        mock_client.synthesize.return_value = mock_future
+        mock_client_getter.return_value = (MagicMock(), mock_client)
+
+        provider = NVIDIAChatterboxTTSProvider(api_key="nvapi_test_key")
+        result = provider.synthesize("Hello candidate.")
+
+        assert result.audio_format == "audio/wav"
+        assert result.audio_bytes[:4] == b"RIFF"
+        assert result.audio_bytes[8:12] == b"WAVE"
+        with wave.open(io.BytesIO(result.audio_bytes), "rb") as wf:
+            assert wf.getnchannels() == 1
+            assert wf.getsampwidth() == 2
+            assert wf.getframerate() == 48000
+            assert wf.getnframes() == 4800
+            assert wf.readframes(4800) == raw_pcm
+
+    @patch("integrations.speech.tts.chatterbox.NVIDIAChatterboxTTSProvider._get_grpc_client")
+    def test_multi_segment_raw_pcm_is_concatenated_into_single_wav(self, mock_client_getter):
+        raw_pcm_1 = struct.pack("<4800h", *([250] * 4800))
+        raw_pcm_2 = struct.pack("<2400h", *([750] * 2400))
+        f1 = MagicMock()
+        f1.result.return_value = MagicMock(audio=raw_pcm_1)
+        f2 = MagicMock()
+        f2.result.return_value = MagicMock(audio=raw_pcm_2)
+        mock_client = MagicMock()
+        mock_client.synthesize.side_effect = [f1, f2]
+        mock_client_getter.return_value = (MagicMock(), mock_client)
+
+        provider = NVIDIAChatterboxTTSProvider(api_key="nvapi_test_key")
+        long_text = ("This is a detailed sentence about distributed systems and Python concurrency. " * 8).strip()
+        result = provider.synthesize(long_text)
+
+        assert result.audio_format == "audio/wav"
+        assert result.audio_bytes[:4] == b"RIFF"
+        with wave.open(io.BytesIO(result.audio_bytes), "rb") as wf:
+            assert wf.getnchannels() == 1
+            assert wf.getsampwidth() == 2
+            assert wf.getframerate() == 48000
+            assert wf.getnframes() == 7200
+            assert wf.readframes(7200) == raw_pcm_1 + raw_pcm_2
+
+    @patch("integrations.speech.tts.chatterbox.NVIDIAChatterboxTTSProvider._get_grpc_client")
+    def test_single_segment_already_wav_is_not_double_wrapped(self, mock_client_getter):
+        valid_wav = make_dummy_wav(4800, sample_rate=48000)
+        mock_future = MagicMock()
+        mock_future.result.return_value = MagicMock(audio=valid_wav)
+        mock_client = MagicMock()
+        mock_client.synthesize.return_value = mock_future
+        mock_client_getter.return_value = (MagicMock(), mock_client)
+
+        provider = NVIDIAChatterboxTTSProvider(api_key="nvapi_test_key")
+        result = provider.synthesize("Short prompt.")
+
+        assert result.audio_bytes == valid_wav
+        with wave.open(io.BytesIO(result.audio_bytes), "rb") as wf:
+            assert wf.getnframes() == 4800
+
+    def test_concatenate_wav_buffers_rejects_unaligned_pcm_and_empty_segment(self):
+        with pytest.raises(AudioValidationError):
+            concatenate_wav_buffers([b"\x01\x02\x03"])
+        with pytest.raises(AudioValidationError):
+            concatenate_wav_buffers([b""])

@@ -32,6 +32,17 @@ def _pcm16_ramp(num_samples: int, offset: int = 0) -> bytes:
     return struct.pack(f"<{num_samples}h", *samples)
 
 
+def _wav_from_pcm16(pcm_bytes: bytes, sample_rate: int = 48000) -> bytes:
+    import io, wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
 @pytest.fixture
 def day4_interview(db):
     uid = uuid.uuid4().hex[:8]
@@ -277,7 +288,7 @@ class TestDay4SyntheticEndToEndLifecycle:
         q1, q2, q3 = await sync_to_async(lambda: list(day4_interview.questions.order_by("sequence_number")))()
 
         mock_tts = MagicMock()
-        mock_tts.synthesize.return_value = MagicMock(audio_bytes=_pcm16_ramp(4800))
+        mock_tts.synthesize.return_value = MagicMock(audio_bytes=_wav_from_pcm16(_pcm16_ramp(4800)))
 
         comm = WebsocketCommunicator(application, ws_path)
         assert (await comm.connect())[0] is True

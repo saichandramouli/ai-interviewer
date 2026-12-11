@@ -337,6 +337,11 @@ class CandidateSubmitTurnView(CandidateBaseView):
         if audio_file:
             content_type = audio_file.content_type or "audio/wav"
             audio_bytes = audio_file.read()
+            if not audio_bytes:
+                return Response(
+                    {"detail": "Uploaded audio payload is empty.", "error_code": "EMPTY_AUDIO"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
             try:
                 stt_result = stt_provider.transcribe(
@@ -414,6 +419,11 @@ class CandidateSynthesizeSpeechView(CandidateBaseView):
                 output_format="audio/wav",
                 metadata={"interview_id": str(interview.id)},
             )
+            if not result.audio_bytes:
+                return Response(
+                    {"detail": "Synthesized speech audio is empty.", "error_code": "EMPTY_TTS_AUDIO"},
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
             resp = HttpResponse(result.audio_bytes, content_type=result.audio_format)
             resp["Content-Disposition"] = f'inline; filename="interview-{interview.id}-speech.{result.audio_format.split("/")[-1]}"'
             resp["X-Speech-Provider"] = result.provider_name

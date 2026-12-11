@@ -93,44 +93,118 @@ def split_text_into_sentences(text: str, max_chars: int = 450) -> List[str]:
     return segments
 
 
-def concatenate_wav_buffers(audio_buffers: List[bytes]) -> bytes:
+def _extract_pcm_and_format(
+    buf: bytes,
+    default_channels: int = 1,
+    default_sample_width: int = 2,
+    default_framerate: int = 48000,
+):
     """
-    Concatenates multiple WAV audio byte buffers into a single valid WAV buffer.
-    If buffers are raw PCM, concatenates them directly.
+    Validates a single audio buffer (either RIFF/WAV or raw PCM16LE) and returns
+    (pcm_bytes, channels, sample_width, framerate, is_wav).
     """
-    if not audio_buffers:
-        return b""
-    if len(audio_buffers) == 1:
-        return audio_buffers[0]
+    if not buf:
+        raise AudioValidationError(
+            "Empty audio segment encountered during WAV packaging.",
+            error_code="TTS_EMPTY_AUDIO",
+        )
 
-    valid_wavs = []
-    pcm_chunks = []
-    channels = 1
-    sample_width = 2
-    framerate = 48000
-
-    for buf in audio_buffers:
+    if buf[:4] == b"RIFF":
         try:
-            with wave.open(io.BytesIO(buf), 'rb') as wf:
+            with wave.open(io.BytesIO(buf), "rb") as wf:
                 channels = wf.getnchannels()
                 sample_width = wf.getsampwidth()
                 framerate = wf.getframerate()
-                pcm_chunks.append(wf.readframes(wf.getnframes()))
-                valid_wavs.append(True)
-        except (wave.Error, EOFError):
-            valid_wavs.append(False)
-            pcm_chunks.append(buf)
+                nframes = wf.getnframes()
+                if nframes <= 0 or sample_width != 2 or channels != 1 or framerate <= 0:
+                    raise AudioValidationError(
+                        "Invalid WAV audio parameters from NVIDIA Chatterbox.",
+                        error_code="TTS_MALFORMED_AUDIO",
+                    )
+                pcm = wf.readframes(nframes)
+        except AudioValidationError:
+            raise
+        except (wave.Error, EOFError) as wav_err:
+            raise AudioValidationError(
+                f"Malformed WAV audio from NVIDIA Chatterbox: {wav_err}",
+                error_code="TTS_MALFORMED_AUDIO",
+            ) from wav_err
+        if not pcm:
+            raise AudioValidationError(
+                "WAV segment contains zero PCM frames.",
+                error_code="TTS_EMPTY_AUDIO",
+            )
+        return pcm, channels, sample_width, framerate, True
 
-    # Reconstruct combined WAV if all or any was a valid WAV
-    combined_pcm = b"".join(pcm_chunks)
+    frame_bytes = default_channels * default_sample_width
+    if len(buf) % frame_bytes != 0:
+        raise AudioValidationError(
+            "Unaligned 16-bit PCM audio from NVIDIA Chatterbox.",
+            error_code="TTS_MALFORMED_AUDIO",
+        )
+    return buf, default_channels, default_sample_width, default_framerate, False
+
+
+def _wrap_pcm_as_wav(pcm_bytes: bytes, channels: int = 1, sample_width: int = 2, framerate: int = 48000) -> bytes:
+    """Wraps validated raw PCM16LE bytes in a standard RIFF/WAV container."""
     out_io = io.BytesIO()
-    with wave.open(out_io, 'wb') as out_wf:
+    with wave.open(out_io, "wb") as out_wf:
         out_wf.setnchannels(channels)
         out_wf.setsampwidth(sample_width)
         out_wf.setframerate(framerate)
-        out_wf.writeframes(combined_pcm)
-
+        out_wf.writeframes(pcm_bytes)
     return out_io.getvalue()
+
+
+def concatenate_wav_buffers(
+    audio_buffers: List[bytes],
+    sample_rate: int = 48000,
+    channels: int = 1,
+    sample_width: int = 2,
+) -> bytes:
+    """
+    Concatenates one or more WAV or raw PCM16LE audio buffers into a single valid
+    RIFF/WAV container. Never returns headerless raw PCM and never double-wraps
+    an already valid WAV buffer.
+    """
+    if not audio_buffers:
+        return b""
+
+    if len(audio_buffers) == 1:
+        pcm, ch, sw, fr, is_wav = _extract_pcm_and_format(
+            audio_buffers[0],
+            default_channels=channels,
+            default_sample_width=sample_width,
+            default_framerate=sample_rate,
+        )
+        return audio_buffers[0] if is_wav else _wrap_pcm_as_wav(pcm, channels=ch, sample_width=sw, framerate=fr)
+
+    pcm_chunks = []
+    target_ch = target_sw = target_fr = None
+
+    for buf in audio_buffers:
+        pcm, ch, sw, fr, _ = _extract_pcm_and_format(
+            buf,
+            default_channels=channels,
+            default_sample_width=sample_width,
+            default_framerate=sample_rate,
+        )
+        if target_ch is None:
+            target_ch, target_sw, target_fr = ch, sw, fr
+        elif (ch, sw, fr) != (target_ch, target_sw, target_fr):
+            raise AudioValidationError(
+                "Inconsistent audio parameters across Chatterbox segments.",
+                error_code="TTS_MALFORMED_AUDIO",
+            )
+        pcm_chunks.append(pcm)
+
+    combined_pcm = b"".join(pcm_chunks)
+    if not combined_pcm:
+        raise AudioValidationError(
+            "Combined Chatterbox audio contains no PCM data.",
+            error_code="TTS_EMPTY_AUDIO",
+        )
+    return _wrap_pcm_as_wav(combined_pcm, channels=target_ch, sample_width=target_sw, framerate=target_fr)
 
 
 class NVIDIAChatterboxTTSProvider(BaseTTSProvider):
@@ -247,13 +321,27 @@ class NVIDIAChatterboxTTSProvider(BaseTTSProvider):
             audio_chunks.append(seg_audio)
             total_duration += seg_duration
 
-        final_audio = concatenate_wav_buffers(audio_chunks)
+        final_audio = concatenate_wav_buffers(audio_chunks, sample_rate=48000, channels=1, sample_width=2)
+        if not final_audio or final_audio[:4] != b"RIFF":
+            raise AudioValidationError(
+                "NVIDIA Chatterbox did not produce a valid WAV container.",
+                error_code="TTS_MALFORMED_AUDIO",
+            )
+        with wave.open(io.BytesIO(final_audio), "rb") as wf:
+            actual_rate = wf.getframerate()
+            actual_frames = wf.getnframes()
+            if actual_frames <= 0 or wf.getsampwidth() != 2 or wf.getnchannels() != 1 or actual_rate <= 0:
+                raise AudioValidationError(
+                    "Invalid final WAV container parameters from NVIDIA Chatterbox.",
+                    error_code="TTS_MALFORMED_AUDIO",
+                )
+            computed_duration = max(0.5, actual_frames / float(actual_rate))
 
         return TTSResult(
             audio_bytes=final_audio,
             audio_format="audio/wav",
-            sample_rate=48000,
-            duration_seconds=round(total_duration, 2),
+            sample_rate=actual_rate,
+            duration_seconds=round(max(total_duration, computed_duration), 2),
             provider_name=self.provider_name,
             metadata={
                 "voice_id": target_voice,
@@ -328,11 +416,14 @@ class NVIDIAChatterboxTTSProvider(BaseTTSProvider):
         if audio_bytes[:4] == b"RIFF":
             try:
                 with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
-                    if wf.getnframes() <= 0 or wf.getsampwidth() != 2 or wf.getnchannels() != 1:
+                    framerate = wf.getframerate()
+                    nframes = wf.getnframes()
+                    if nframes <= 0 or wf.getsampwidth() != 2 or wf.getnchannels() != 1 or framerate <= 0:
                         raise AudioValidationError(
                             "Invalid WAV audio parameters from NVIDIA Chatterbox.",
                             error_code="TTS_MALFORMED_AUDIO",
                         )
+                    duration = max(0.5, nframes / float(framerate))
             except AudioValidationError:
                 raise
             except (wave.Error, EOFError) as wav_err:
@@ -340,14 +431,14 @@ class NVIDIAChatterboxTTSProvider(BaseTTSProvider):
                     f"Malformed WAV audio from NVIDIA Chatterbox: {wav_err}",
                     error_code="TTS_MALFORMED_AUDIO",
                 ) from wav_err
-        elif len(audio_bytes) % 2 != 0:
-            raise AudioValidationError(
-                "Unaligned 16-bit PCM audio from NVIDIA Chatterbox.",
-                error_code="TTS_MALFORMED_AUDIO",
-            )
-
-        # Calculate duration: 48000 samples/sec * 2 bytes/sample = 96000 bytes/sec
-        duration = max(0.5, len(audio_bytes) / 96000.0)
+        else:
+            if len(audio_bytes) % 2 != 0:
+                raise AudioValidationError(
+                    "Unaligned 16-bit PCM audio from NVIDIA Chatterbox.",
+                    error_code="TTS_MALFORMED_AUDIO",
+                )
+            # Calculate duration: 48000 samples/sec * 2 bytes/sample = 96000 bytes/sec
+            duration = max(0.5, len(audio_bytes) / 96000.0)
         return audio_bytes, duration
 
     def _handle_grpc_error(self, exc: Exception):

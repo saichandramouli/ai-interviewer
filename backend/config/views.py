@@ -13,6 +13,8 @@ from rest_framework.views import APIView
 _EXPLICIT_MIME_TYPES = {
     ".js": "application/javascript",
     ".mjs": "application/javascript",
+    ".wasm": "application/wasm",
+    ".onnx": "application/octet-stream",
     ".css": "text/css",
     ".svg": "image/svg+xml",
     ".json": "application/json",
@@ -61,6 +63,15 @@ def serve_frontend_asset(request, path: str):
     target = _resolve_safe_file(assets_dir, path)
     response = FileResponse(target.open("rb"), content_type=_guess_content_type(target))
     response["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
+
+
+def serve_frontend_vad_asset(request, path: str):
+    """Serves Silero VAD and ONNX Runtime assets from frontend/dist/vad/ with explicit MIME types."""
+    vad_dir = _get_frontend_dist_dir() / "vad"
+    target = _resolve_safe_file(vad_dir, path)
+    response = FileResponse(target.open("rb"), content_type=_guess_content_type(target))
+    response["Cache-Control"] = "public, max-age=86400"
     return response
 
 
